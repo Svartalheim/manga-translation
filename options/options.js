@@ -1,6 +1,7 @@
 import {
   DEFAULT_GEMINI_PROFILE,
   DEFAULT_PROFILE,
+  DEFAULT_VERTEX_EXPRESS_PROFILE,
   FONT_PRESETS,
   MSG,
   SOURCE_LANGUAGES,
@@ -58,30 +59,44 @@ function populateStaticOptions() {
 
 function renderProfileFields() {
   const profile = getActiveProfile(settings);
-  const isGemini = profile.providerType === 'gemini-aistudio';
+  const isVertex = profile.providerType === 'vertex-express';
+  const isGemini = isVertex || profile.providerType === 'gemini-aistudio';
 
   $('opt-profile-select').innerHTML = settings.profiles
     .map((p) => {
-      const badge = p.providerType === 'gemini-aistudio' ? 'Gemini AI Studio' : p.baseUrl;
+      const badge =
+        p.providerType === 'vertex-express'
+          ? 'Vertex Express'
+          : p.providerType === 'gemini-aistudio'
+            ? 'Gemini AI Studio'
+            : p.baseUrl;
       return `<option value="${p.id}">${p.name} (${badge})</option>`;
     })
     .join('');
   $('opt-profile-select').value = profile.id;
   $('btn-del-profile').disabled = settings.profiles.length <= 1;
 
-  $('opt-provider-type').value = isGemini ? 'gemini-aistudio' : 'omniroute';
+  $('opt-provider-type').value = profile.providerType || 'omniroute';
   $('opt-profile-name').value = profile.name;
   $('opt-base-url').value = profile.baseUrl;
   $('opt-api-key').value = profile.apiKey || '';
 
   // Dynamic hints/placeholders per provider type
-  if (isGemini) {
+  if (isVertex) {
+    $('lbl-base-url').textContent = 'Vertex AI Express Base URL';
+    $('opt-base-url').placeholder = 'https://aiplatform.googleapis.com/v1/publishers/google';
+    $('hint-base-url').innerHTML = 'Default: <code>https://aiplatform.googleapis.com/v1/publishers/google</code> (uses <code>x-goog-api-key</code> with <code>AQ.*</code> keys).';
+    $('lbl-api-key').textContent = 'Vertex AI Express API Key(s) (AQ.*)';
+    $('opt-api-key').placeholder = 'AQ.Ab8... (comma-separate multiple keys to auto-rotate on 429)';
+    $('hint-api-key').innerHTML = 'Paste your Vertex AI Express Mode <code>AQ.*</code> key. Test Connection verifies via a quick <code>:generateContent</code> ping.';
+    $('opt-image-protocol').disabled = true;
+  } else if (isGemini) {
     $('lbl-base-url').textContent = 'Google AI Studio API Base URL';
     $('opt-base-url').placeholder = 'https://generativelanguage.googleapis.com/v1beta';
-    $('hint-base-url').innerHTML = 'Default: <code>https://generativelanguage.googleapis.com/v1beta</code> (uses native <code>:generateContent</code> + <code>x-goog-api-key</code>).';
+    $('hint-base-url').innerHTML = 'Default: <code>https://generativelanguage.googleapis.com/v1beta</code> (<code>AQ.*</code> Vertex Express keys auto-fallback to <code>aiplatform.googleapis.com</code>).';
     $('lbl-api-key').textContent = 'Google AI Studio API Key(s)';
-    $('opt-api-key').placeholder = 'AIzaSy... (comma-separate multiple keys to auto-rotate on 429)';
-    $('hint-api-key').innerHTML = 'Get a free or paid key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:#818cf8;font-weight:600;">aistudio.google.com/apikey ↗</a>. Paste multiple comma-separated keys to auto-rotate on rate limits.';
+    $('opt-api-key').placeholder = 'AIzaSy... or AQ.... (comma-separate multiple keys to rotate)';
+    $('hint-api-key').innerHTML = 'Get a key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:#818cf8;font-weight:600;">aistudio.google.com/apikey ↗</a>. Paste multiple comma-separated keys to auto-rotate on rate limits.';
     $('opt-image-protocol').disabled = true;
   } else {
     $('lbl-base-url').textContent = 'OmniRoute Base URL';
@@ -281,18 +296,22 @@ function bindEvents() {
   $('opt-provider-type').addEventListener('change', (e) => {
     const nextType = e.target.value;
     const cur = getActiveProfile(settings);
-    if (nextType === 'gemini-aistudio') {
+    if (nextType === 'vertex-express') {
+      updateActiveProfile({
+        providerType: 'vertex-express',
+        baseUrl: DEFAULT_VERTEX_EXPRESS_PROFILE.baseUrl,
+        visionModel: cur.visionModel === 'auto' ? 'gemini-2.5-flash' : cur.visionModel
+      });
+    } else if (nextType === 'gemini-aistudio') {
       updateActiveProfile({
         providerType: 'gemini-aistudio',
-        baseUrl: /localhost|127\.0\.0\.1|omniroute/i.test(cur.baseUrl)
-          ? DEFAULT_GEMINI_PROFILE.baseUrl
-          : cur.baseUrl,
+        baseUrl: DEFAULT_GEMINI_PROFILE.baseUrl,
         visionModel: cur.visionModel === 'auto' ? 'gemini-2.5-flash' : cur.visionModel
       });
     } else {
       updateActiveProfile({
         providerType: 'omniroute',
-        baseUrl: /generativelanguage\.googleapis\.com/i.test(cur.baseUrl)
+        baseUrl: /googleapis\.com/i.test(cur.baseUrl)
           ? DEFAULT_PROFILE.baseUrl
           : cur.baseUrl
       });
@@ -359,7 +378,8 @@ function bindEvents() {
     const res = await sendBg({ type: MSG.TEST_CONNECTION, profile });
     if (res?.ok) {
       status.className = 'conn-status ok';
-      status.textContent = `Connected! ${res.rawCount} model(s)/combo(s) discovered in ${res.latencyMs}ms.`;
+      const via = res.resolvedProvider === 'vertex-express' ? ' via Vertex AI Express Mode' : '';
+      status.textContent = `Connected${via}! ${res.rawCount} model(s) ready (${res.latencyMs}ms).`;
       const refreshed = await sendBg({ type: MSG.GET_SETTINGS });
       if (refreshed?.ok) {
         settings = refreshed.settings;

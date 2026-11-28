@@ -43,6 +43,36 @@ export const DEFAULT_GEMINI_PROFILE = {
   timeoutMs: 120000
 };
 
+export const DEFAULT_VERTEX_EXPRESS_PROFILE = {
+  id: 'vertex-express',
+  name: 'Vertex AI Express (AQ.* Key)',
+  providerType: 'vertex-express',
+  baseUrl: 'https://aiplatform.googleapis.com/v1/publishers/google',
+  apiKey: '',
+  visionModel: 'gemini-2.5-flash',
+  translationModel: '',
+  useTwoStage: false,
+  renderMode: 'overlay',
+  imageEditModel: 'gemini-2.5-flash-image',
+  imageEditProtocol: 'auto',
+  guidedRedraw: true,
+  imageEditQuality: 'high',
+  customHeaders: '{}',
+  useJsonResponseFormat: true,
+  temperature: 0.2,
+  maxTokens: 4096,
+  timeoutMs: 120000
+};
+
+export const VERTEX_EXPRESS_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash-image',
+  'gemini-3-pro-image-preview',
+  'gemini-2.0-flash'
+];
+
 export const DEFAULT_SETTINGS = {
   activeProfileId: 'omniroute-local',
   profiles: [DEFAULT_PROFILE, DEFAULT_GEMINI_PROFILE],

@@ -1,3 +1,4 @@
+import { VERTEX_EXPRESS_MODELS } from './constants.js';
 import {
   buildImageRedrawPrompt,
   buildOcrOnlyPrompt,
@@ -10,6 +11,7 @@ import {
 } from './response-parser.js';
 
 const GEMINI_DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+const VERTEX_EXPRESS_BASE_URL = 'https://aiplatform.googleapis.com/v1/publishers/google';
 const GEMINI_SAFETY_SETTINGS = [
   { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
   { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
@@ -18,11 +20,23 @@ const GEMINI_SAFETY_SETTINGS = [
 ];
 let geminiKeyCursor = 0;
 
+export function isVertexExpressProvider(profile = {}) {
+  return (
+    profile?.providerType === 'vertex-express' ||
+    /aiplatform\.googleapis\.com/i.test(String(profile?.baseUrl || ''))
+  );
+}
+
 export function isGeminiProvider(profile = {}) {
   return (
+    isVertexExpressProvider(profile) ||
     profile?.providerType === 'gemini-aistudio' ||
     /generativelanguage\.googleapis\.com/i.test(String(profile?.baseUrl || ''))
   );
+}
+
+function isVertexExpressKey(apiKey) {
+  return /^AQ\./.test(String(apiKey || '').trim());
 }
 
 /**
@@ -302,13 +316,61 @@ function formatGeminiHttpError(status, bodyText) {
 }
 
 /**
- * Fetches available Gemini models from Google AI Studio GET /v1beta/models
+ * Tests a Vertex AI Express Mode key (`AQ.*`) via a minimal :generateContent ping
+ * (Vertex Express does not expose a public GET /models listing route).
+ */
+async function testVertexExpressConnection(profile, fetchImpl = fetch) {
+  const started = Date.now();
+  const keys = parseApiKeys(profile.apiKey);
+  if (keys.length === 0) {
+    throw new Error('Missing Vertex AI Express API key (AQ.*).');
+  }
+
+  const probeModel =
+    profile.visionModel && profile.visionModel !== 'auto'
+      ? profile.visionModel
+      : 'gemini-2.5-flash';
+  const vertexProfile = {
+    ...profile,
+    providerType: 'vertex-express',
+    baseUrl: /aiplatform\.googleapis\.com/i.test(profile.baseUrl || '')
+      ? profile.baseUrl
+      : VERTEX_EXPRESS_BASE_URL
+  };
+
+  await callGeminiGenerateContent(vertexProfile, {
+    model: probeModel,
+    parts: [{ text: 'Reply with OK' }],
+    jsonMode: false,
+    temperature: 0,
+    maxTokens: 8,
+    retries: 0,
+    fetchImpl
+  });
+
+  const models = [...new Set([probeModel, ...VERTEX_EXPRESS_MODELS])];
+  return {
+    ok: true,
+    models,
+    rawCount: models.length,
+    latencyMs: Date.now() - started,
+    resolvedProvider: 'vertex-express'
+  };
+}
+
+/**
+ * Fetches available Gemini models from Google AI Studio GET /v1beta/models,
+ * OR validates a Vertex AI Express Mode (`AQ.*`) key via aiplatform.googleapis.com.
  */
 export async function fetchGeminiModels(profile, fetchImpl = fetch) {
   const started = Date.now();
   const keys = parseApiKeys(profile.apiKey);
   if (keys.length === 0) {
-    throw new Error('Missing Google AI Studio API key. Create one at aistudio.google.com/apikey.');
+    throw new Error('Missing Google AI Studio / Vertex Express API key. Create one at aistudio.google.com/apikey.');
+  }
+
+  if (isVertexExpressProvider(profile)) {
+    return await testVertexExpressConnection(profile, fetchImpl);
   }
 
   const baseUrl = profile.baseUrl || GEMINI_DEFAULT_BASE_URL;
@@ -327,6 +389,14 @@ export async function fetchGeminiModels(profile, fetchImpl = fetch) {
 
   const text = await response.text();
   if (!response.ok) {
+    // AQ.* keys are commonly issued by Vertex AI Express Mode — auto-test aiplatform.googleapis.com on 400/401/403!
+    if (isVertexExpressKey(keys[0]) && (response.status === 400 || response.status === 401 || response.status === 403)) {
+      try {
+        return await testVertexExpressConnection(profile, fetchImpl);
+      } catch {
+        // Fall through with original + hint
+      }
+    }
     throw new Error(formatGeminiHttpError(response.status, text));
   }
 
@@ -345,14 +415,16 @@ export async function fetchGeminiModels(profile, fetchImpl = fetch) {
     ok: true,
     models: unique,
     rawCount: unique.length,
-    latencyMs: Date.now() - started
+    latencyMs: Date.now() - started,
+    resolvedProvider: 'gemini-aistudio'
   };
 }
 
 /**
- * Native Google AI Studio POST /v1beta/models/{model}:generateContent
+ * Native Google AI Studio / Vertex AI Express POST .../models/{model}:generateContent
  * Supports JSON vision/text output, native image editing (`responseModalities: ['TEXT', 'IMAGE']`),
- * manga-safe BLOCK_NONE safety filters, and automatic multi-key rotation on 429.
+ * manga-safe BLOCK_NONE safety filters, automatic multi-key rotation on 429, and automatic
+ * AQ.* key routing fallback to Vertex AI Express Mode (`aiplatform.googleapis.com/v1/publishers/google`).
  */
 export async function callGeminiGenerateContent(
   profile,
@@ -370,12 +442,15 @@ export async function callGeminiGenerateContent(
 ) {
   const keys = parseApiKeys(profile.apiKey);
   if (keys.length === 0) {
-    throw new Error('Missing Google AI Studio API key. Add it in OmniTorii Settings → Provider.');
+    throw new Error('Missing Google AI Studio / Vertex Express API key. Add it in OmniTorii Settings → Provider.');
   }
 
   const cleanModel = String(model || 'gemini-2.5-flash').trim().replace(/^models\//, '');
-  const baseUrl = profile.baseUrl || GEMINI_DEFAULT_BASE_URL;
-  const url = buildEndpointUrl(baseUrl, `/models/${encodeURIComponent(cleanModel)}:generateContent`);
+  const initialVertex = isVertexExpressProvider(profile);
+  let activeBaseUrl = initialVertex
+    ? profile.baseUrl || VERTEX_EXPRESS_BASE_URL
+    : profile.baseUrl || GEMINI_DEFAULT_BASE_URL;
+  let triedVertexFallback = initialVertex;
 
   const buildBody = (useJsonMime) => {
     const generationConfig = {
@@ -394,12 +469,13 @@ export async function callGeminiGenerateContent(
   };
 
   let useJsonMime = Boolean(jsonMode && profile.useJsonResponseFormat);
-  const maxAttempts = Math.max(retries + 1, keys.length);
+  const maxAttempts = Math.max(retries + 1, keys.length) + 1;
   const startCursor = geminiKeyCursor;
   let lastError = null;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const apiKey = keys[(startCursor + attempt) % keys.length];
+    const url = buildEndpointUrl(activeBaseUrl, `/models/${encodeURIComponent(cleanModel)}:generateContent`);
     const headers = {
       'Content-Type': 'application/json',
       'x-goog-api-key': apiKey,
@@ -422,6 +498,16 @@ export async function callGeminiGenerateContent(
       if (!response.ok) {
         if (response.status === 400 && useJsonMime && /responseMimeType|JSON/i.test(text)) {
           useJsonMime = false;
+          continue;
+        }
+        // Auto-route AQ.* Vertex AI Express keys if generativelanguage.googleapis.com rejects auth
+        if (
+          !triedVertexFallback &&
+          isVertexExpressKey(apiKey) &&
+          (response.status === 400 || response.status === 401 || response.status === 403)
+        ) {
+          triedVertexFallback = true;
+          activeBaseUrl = VERTEX_EXPRESS_BASE_URL;
           continue;
         }
         const err = new Error(formatGeminiHttpError(response.status, text));

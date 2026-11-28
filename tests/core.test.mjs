@@ -929,3 +929,61 @@ test('Google AI Studio: redrawImageSlice uses native responseModalities TEXT+IMA
   assert.equal(res.protocolUsed, 'gemini-native');
   assert.equal(res.redrawnDataUrl, `data:image/png;base64,${outB64}`);
 });
+
+test('Vertex AI Express: AQ.* key auto-falls back from AI Studio to aiplatform.googleapis.com', async () => {
+  const urls = [];
+  const mockFetch = async (url, init) => {
+    urls.push(url);
+    assert.equal(init.headers?.['x-goog-api-key'], 'AQ.Ab8TestExpressKey');
+
+    // generativelanguage.googleapis.com rejects Vertex Express AQ.* key with 401
+    if (url.includes('generativelanguage.googleapis.com')) {
+      return {
+        ok: false,
+        status: 401,
+        text: async () => JSON.stringify({ error: { message: 'Request had invalid authentication credentials.' } })
+      };
+    }
+
+    // aiplatform.googleapis.com/v1/publishers/google succeeds!
+    assert.match(url, /^https:\/\/aiplatform\.googleapis\.com\/v1\/publishers\/google\/models\/gemini-2\.5-flash:generateContent$/);
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [{
+              text: JSON.stringify({
+                regions: [{ bbox: [100, 100, 300, 400], original: 'テスト', translation: 'Test', type: 'speech' }]
+              })
+            }]
+          }
+        }]
+      })
+    };
+  };
+
+  // Even when configured on Google AI Studio URL, AQ.* key auto-routes to Vertex AI Express!
+  const profile = normalizeProfile({
+    ...DEFAULT_GEMINI_PROFILE,
+    apiKey: 'AQ.Ab8TestExpressKey',
+    visionModel: 'gemini-2.5-flash'
+  });
+
+  const connRes = await fetchOmniRouteModels(profile, mockFetch);
+  assert.equal(connRes.ok, true);
+  assert.equal(connRes.resolvedProvider, 'vertex-express');
+  assert.ok(connRes.models.includes('gemini-2.5-flash'));
+
+  const trRes = await translateImageSlice({
+    profile,
+    settings: DEFAULT_SETTINGS,
+    imageDataUrl: 'data:image/jpeg;base64,AAAA',
+    imageWidth: 750,
+    imageHeight: 1080,
+    fetchImpl: mockFetch
+  });
+  assert.equal(trRes.regions[0].translation, 'Test');
+  assert.ok(urls.some((u) => u.includes('aiplatform.googleapis.com/v1/publishers/google')));
+});

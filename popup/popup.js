@@ -76,7 +76,7 @@ function populateStaticDropdowns() {
 
 function populateModelsDatalist(profile) {
   const dl = $('model-datalist');
-  const isGemini = profile.providerType === 'gemini-aistudio';
+  const isGemini = profile.providerType === 'gemini-aistudio' || profile.providerType === 'vertex-express';
   const cached = settings?.cachedModels?.[profile.id]?.models || [];
   const isAiRedraw = profile.renderMode !== 'overlay';
   const suggested = isAiRedraw
@@ -94,7 +94,8 @@ function populateModelsDatalist(profile) {
 function syncUiFromSettings() {
   const profile = getActiveProfile(settings);
   const isAiRedraw = profile.renderMode !== 'overlay';
-  const isGemini = profile.providerType === 'gemini-aistudio';
+  const isVertex = profile.providerType === 'vertex-express';
+  const isGemini = isVertex || profile.providerType === 'gemini-aistudio';
 
   $('mode-ai-redraw').classList.toggle('active', isAiRedraw);
   $('mode-overlay').classList.toggle('active', !isAiRedraw);
@@ -117,7 +118,11 @@ function syncUiFromSettings() {
     .join('');
   profSel.value = profile.id;
 
-  $('profile-url-label').textContent = isGemini ? 'Google AI Studio (Gemini API)' : profile.baseUrl;
+  $('profile-url-label').textContent = isVertex
+    ? 'Vertex AI Express (AQ.*)'
+    : isGemini
+      ? 'Google AI Studio (Gemini API)'
+      : profile.baseUrl;
   $('model-input').value = isAiRedraw
     ? profile.imageEditModel || 'gemini-2.5-flash-image'
     : profile.visionModel || (isGemini ? 'gemini-2.5-flash' : 'auto');

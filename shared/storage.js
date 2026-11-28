@@ -1,15 +1,35 @@
-import { DEFAULT_GEMINI_PROFILE, DEFAULT_PROFILE, DEFAULT_SETTINGS } from './constants.js';
+import {
+  DEFAULT_GEMINI_PROFILE,
+  DEFAULT_PROFILE,
+  DEFAULT_SETTINGS,
+  DEFAULT_VERTEX_EXPRESS_PROFILE
+} from './constants.js';
 
 const STORAGE_KEY = 'omnitorii_settings_v1';
 const LOGS_KEY = 'omnitorii_logs_v1';
 const MAX_LOGS = 60;
 
 export function normalizeProfile(profile = {}) {
+  const urlStr = String(profile.baseUrl || '');
+  const inferredVertex =
+    profile.providerType === 'vertex-express' ||
+    /aiplatform\.googleapis\.com/i.test(urlStr);
   const inferredGemini =
-    profile.providerType === 'gemini-aistudio' ||
-    /generativelanguage\.googleapis\.com/i.test(String(profile.baseUrl || ''));
-  const providerType = inferredGemini ? 'gemini-aistudio' : 'omniroute';
-  const baseDefaults = providerType === 'gemini-aistudio' ? DEFAULT_GEMINI_PROFILE : DEFAULT_PROFILE;
+    !inferredVertex &&
+    (profile.providerType === 'gemini-aistudio' ||
+      /generativelanguage\.googleapis\.com/i.test(urlStr));
+
+  const providerType = inferredVertex
+    ? 'vertex-express'
+    : inferredGemini
+      ? 'gemini-aistudio'
+      : 'omniroute';
+  const baseDefaults =
+    providerType === 'vertex-express'
+      ? DEFAULT_VERTEX_EXPRESS_PROFILE
+      : providerType === 'gemini-aistudio'
+        ? DEFAULT_GEMINI_PROFILE
+        : DEFAULT_PROFILE;
 
   const baseUrl = String(profile.baseUrl || baseDefaults.baseUrl)
     .trim()
