@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OmniTorii — Settings &amp; OmniRoute Configuration</title>
+  <link rel="stylesheet" href="options.css" />
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">鳥</div>
+        <div>
+          <div class="brand-name">OmniTorii</div>
+          <div class="brand-sub">OmniRoute Image Translator</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="provider">AI Provider &amp; Keys</button>
+        <button class="nav-btn" data-tab="translation">Translation &amp; Glossary</button>
+        <button class="nav-btn" data-tab="visuals">Typesetting &amp; Slicing</button>
+        <button class="nav-btn" data-tab="sites">Site Rules &amp; Shortcuts</button>
+        <button class="nav-btn" data-tab="logs">Diagnostics &amp; Backup</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="save-indicator" id="save-indicator">All changes saved</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- TAB 1: PROVIDER (OMNIROUTE / GOOGLE AI STUDIO) -->
+      <section class="panel active" id="tab-provider">
+        <div class="panel-hdr">
+          <div>
+            <h1>AI Provider &amp; API Keys</h1>
+            <p>Connect your local/self-hosted <b>OmniRoute</b> gateway OR paste your <b>Google AI Studio (Gemini)</b> API key(s) directly.</p>
+          </div>
+          <div class="hdr-actions">
+            <button class="btn" id="btn-add-profile">+ OmniRoute</button>
+            <button class="btn primary" id="btn-add-gemini">+ Google AI Studio</button>
+            <button class="btn danger" id="btn-del-profile">Delete Profile</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="grid-3">
+            <div class="field">
+              <label for="opt-profile-select">Active Profile</label>
+              <select id="opt-profile-select"></select>
+            </div>
+            <div class="field">
+              <label for="opt-provider-type">Provider Type</label>
+              <select id="opt-provider-type">
+                <option value="omniroute">OmniRoute / OpenAI-Compatible</option>
+                <option value="gemini-aistudio">Google AI Studio (Gemini API)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="opt-profile-name">Profile Display Name</label>
+              <input type="text" id="opt-profile-name" placeholder="OmniRoute (Local)" />
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="opt-base-url" id="lbl-base-url">OmniRoute Base URL</label>
+              <input type="url" id="opt-base-url" placeholder="http://localhost:20128/v1" />
+              <span class="hint" id="hint-base-url">Include <code>/v1</code>. Example: <code>http://localhost:20128/v1</code> or your remote VPS URL.</span>
+            </div>
+            <div class="field">
+              <label for="opt-api-key" id="lbl-api-key">API Key</label>
+              <div class="input-with-btn">
+                <input type="password" id="opt-api-key" placeholder="sk-omni-..." autocomplete="off" />
+                <button class="btn small" id="btn-toggle-key" type="button">Show</button>
+              </div>
+              <span class="hint" id="hint-api-key">Generated in OmniRoute Dashboard → Endpoints / API Keys.</span>
+            </div>
+          </div>
+
+          <div class="conn-bar">
+            <button class="btn primary" id="btn-test-omniroute" type="button">Test Connection &amp; Fetch Models</button>
+            <div class="conn-status" id="opt-conn-status">Click to verify connectivity and load models from your provider.</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Smart Rendering Pipeline (AI Image Redraw vs Classic Overlay)</h2>
+          <div class="grid-2">
+            <div class="field">
+              <label for="opt-render-mode">Translation Render Mode</label>
+              <select id="opt-render-mode">
+                <option value="ai-redraw">✨ AI Smart Image Redraw (Image-to-Image generation &amp; native lettering)</option>
+                <option value="overlay">Aa Classic Canvas Overlay (Bounding-box cleaning + local font typesetting)</option>
+              </select>
+              <span class="hint"><b>AI Smart Image Redraw</b> uses your OmniRoute image-editing model to erase foreign text, reconstruct artwork behind SFX, and draw translated comic lettering naturally inside the picture.</span>
+            </div>
+            <div class="field">
+              <label for="opt-image-edit-model">AI Image Editing / Generation Model</label>
+              <input type="text" id="opt-image-edit-model" list="opt-image-models-list" placeholder="gemini-2.5-flash-image" />
+              <datalist id="opt-image-models-list"></datalist>
+              <span class="hint">Pick any image-editing model on OmniRoute (e.g. <code>gemini-2.5-flash-image</code>, <code>gemini-3-pro-image-preview</code>, <code>Nano-Banana2</code>, <code>gpt-image-1</code>, or a custom combo).</span>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="opt-image-protocol">OmniRoute Image Edit Protocol</label>
+              <select id="opt-image-protocol">
+                <option value="auto">Auto-Detect with Fallback (Recommended)</option>
+                <option value="chat-multimodal">Chat Multimodal (POST /v1/chat/completions • modalities: image+text)</option>
+                <option value="images-edits">OpenAI Image Edits (POST /v1/images/edits • multipart/JSON)</option>
+              </select>
+              <span class="hint">Auto-Detect routes Gemini/Nano-Banana models via Chat Multimodal and GPT-Image/Flux/Qwen models via <code>/v1/images/edits</code>, falling back automatically if needed.</span>
+            </div>
+            <div class="field">
+              <label for="opt-image-quality">AI Redraw Quality Hint</label>
+              <select id="opt-image-quality">
+                <option value="high">High (Crisp lettering &amp; fine lineart)</option>
+                <option value="medium">Medium (Faster &amp; lower cost)</option>
+                <option value="auto">Auto (Provider default)</option>
+              </select>
+              <span class="hint">Passed to providers that support quality levels (e.g. GPT-Image / OmniRoute image endpoints).</span>
+            </div>
+          </div>
+
+          <label class="inline-check">
+            <input type="checkbox" id="opt-guided-redraw" />
+            <span><b>Guided AI Redraw (Recommended):</b> First use the Vision Model below to transcribe &amp; translate with Glossary + Chapter Context, then pass the exact script to the Image Edit Model (also skips image generation on textless panels!)</span>
+          </label>
+        </div>
+
+        <div class="card">
+          <h2>Vision &amp; Text Model Routing</h2>
+          <div class="grid-2">
+            <div class="field">
+              <label for="opt-vision-model">Vision Model / OmniRoute Combo</label>
+              <input type="text" id="opt-vision-model" list="opt-models-list" placeholder="auto" />
+              <datalist id="opt-models-list"></datalist>
+              <span class="hint">Use <code>auto</code> for OmniRoute smart routing, a combo name, or a specific vision model (e.g. <code>gemini-2.5-flash</code>, <code>gpt-4o</code>).</span>
+            </div>
+
+            <div class="field">
+              <label class="inline-check">
+                <input type="checkbox" id="opt-two-stage" />
+                <span>Enable Two-Stage Pipeline (Vision OCR → Separate Translation LLM)</span>
+              </label>
+              <input type="text" id="opt-translation-model" list="opt-models-list" placeholder="e.g. deepseek-chat, claude-sonnet, or combo" />
+              <span class="hint">When enabled, Vision Model detects &amp; transcribes text, and this LLM produces the final translation.</span>
+            </div>
+          </div>
+
+          <div class="grid-4">
+            <div class="field">
+              <label for="opt-temp">Temperature</label>
+              <input type="number" id="opt-temp" min="0" max="1.5" step="0.05" />
+            </div>
+            <div class="field">
+              <label for="opt-max-tokens">Max Tokens</label>
+              <input type="number" id="opt-max-tokens" min="256" max="16384" step="256" />
+            </div>
+            <div class="field">
+              <label for="opt-timeout">Timeout (ms)</label>
+              <input type="number" id="opt-timeout" min="10000" max="300000" step="5000" />
+            </div>
+            <div class="field">
+              <label for="opt-concurrency">Parallel Images</label>
+              <input type="number" id="opt-concurrency" min="1" max="6" step="1" />
+            </div>
+          </div>
+
+          <label class="inline-check">
+            <input type="checkbox" id="opt-json-mode" />
+            <span>Request <code>response_format: json_object</code> (automatically falls back if an upstream provider doesn't support it)</span>
+          </label>
+
+          <div class="field">
+            <label for="opt-custom-headers">Extra HTTP Headers (JSON object)</label>
+            <textarea id="opt-custom-headers" rows="2" placeholder='{"X-Custom-Header": "value"}'></textarea>
+            <span class="hint">Optional headers sent to your OmniRoute proxy (e.g. Cloudflare Access or routing headers).</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: TRANSLATION & GLOSSARY -->
+      <section class="panel" id="tab-translation">
+        <div class="panel-hdr">
+          <div>
+            <h1>Translation &amp; Glossary</h1>
+            <p>Tune localization tone, cross-page character name memory, and custom terminology.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="grid-3">
+            <div class="field">
+              <label for="opt-source-lang">Source Language</label>
+              <select id="opt-source-lang"></select>
+            </div>
+            <div class="field">
+              <label for="opt-target-lang">Target Language</label>
+              <input type="text" id="opt-target-lang" list="opt-target-list" />
+              <datalist id="opt-target-list"></datalist>
+            </div>
+            <div class="field">
+              <label for="opt-style">Translation Style</label>
+              <select id="opt-style"></select>
+            </div>
+          </div>
+
+          <div class="check-grid">
+            <label class="inline-check">
+              <input type="checkbox" id="opt-translate-sfx" />
+              <span>Translate sound effects (SFX) &amp; handwritten notes</span>
+            </label>
+            <label class="inline-check">
+              <input type="checkbox" id="opt-honorifics" />
+              <span>Keep Japanese/Korean honorifics (-san, -kun, -senpai, oppa, hyung)</span>
+            </label>
+            <label class="inline-check">
+              <input type="checkbox" id="opt-context-mem" />
+              <span>Cross-page context memory (keeps names &amp; terms consistent across chapter pages)</span>
+            </label>
+          </div>
+
+          <div class="row-between">
+            <div class="field" style="max-width:220px;">
+              <label for="opt-context-pages">Context Memory Window (pages)</label>
+              <input type="number" id="opt-context-pages" min="1" max="15" />
+            </div>
+            <button class="btn" id="btn-clear-cache" type="button">Clear Session Cache &amp; Context</button>
+          </div>
+
+          <div class="field">
+            <label for="opt-custom-prompt">Custom Prompt Instructions</label>
+            <textarea id="opt-custom-prompt" rows="3" placeholder="e.g. Translate casually using natural American English slang; keep martial arts move names in Title Case."></textarea>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row-between">
+            <div>
+              <h2>Glossary (Exact Term Overrides)</h2>
+              <p class="hint">Enforce consistent character names, guilds, skills, or recurring terms.</p>
+            </div>
+            <button class="btn primary small" id="btn-add-glossary" type="button">+ Add Term</button>
+          </div>
+          <div class="glossary-list" id="glossary-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: TYPESETTING & SLICING -->
+      <section class="panel" id="tab-visuals">
+        <div class="panel-hdr">
+          <div>
+            <h1>Typesetting &amp; Webtoon Slicing</h1>
+            <p>Control how original text is cleaned/inpainted, how translated dialogue is rendered, and how tall strips are sliced.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Typography &amp; Cleaning</h2>
+          <div class="grid-2">
+            <div class="field">
+              <label for="opt-font-preset">Font Preset</label>
+              <select id="opt-font-preset"></select>
+            </div>
+            <div class="field">
+              <label for="opt-custom-font">Custom System / Local Font (optional)</label>
+              <input type="text" id="opt-custom-font" placeholder="e.g. Wild Words, CC Astro City, Anime Ace" />
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="opt-clean-mode">Background Cleaning Method</label>
+              <select id="opt-clean-mode">
+                <option value="auto">Auto Smart (Bubble Sample + Edge Inpaint on Art)</option>
+                <option value="solid">Solid Sampled Fill (Soft Feathered Box)</option>
+                <option value="inpaint">Edge-Interpolated Inpaint (All Regions)</option>
+                <option value="oval">Bubble Oval Fill</option>
+                <option value="pill">Translucent Subtitle Card</option>
+                <option value="none">No Background Cleaning (Text + Outline only)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="opt-stroke">Text Outline / Halo Stroke</label>
+              <select id="opt-stroke">
+                <option value="auto">Auto (On SFX, signs, and complex art)</option>
+                <option value="always">Always outline text</option>
+                <option value="never">Never outline text</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid-4">
+            <div class="field">
+              <label for="opt-font-scale">Font Scale (<span id="lbl-font-scale">1.0x</span>)</label>
+              <input type="range" id="opt-font-scale" min="0.6" max="1.6" step="0.05" />
+            </div>
+            <div class="field">
+              <label for="opt-min-font">Min Font (px)</label>
+              <input type="number" id="opt-min-font" min="8" max="24" />
+            </div>
+            <div class="field">
+              <label for="opt-max-font">Max Font (px)</label>
+              <input type="number" id="opt-max-font" min="16" max="96" />
+            </div>
+            <div class="field">
+              <label for="opt-padding">Box Padding (px)</label>
+              <input type="number" id="opt-padding" min="0" max="24" />
+            </div>
+          </div>
+
+          <div class="check-grid">
+            <label class="inline-check">
+              <input type="checkbox" id="opt-uppercase" />
+              <span>UPPERCASE comic speech bubbles</span>
+            </label>
+            <label class="inline-check">
+              <input type="checkbox" id="opt-bold-speech" />
+              <span>Bold dialogue text by default</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Image Detection &amp; Tall Webtoon Slicing</h2>
+          <div class="grid-4">
+            <div class="field">
+              <label for="opt-min-w">Min Width (px)</label>
+              <input type="number" id="opt-min-w" min="32" max="1000" />
+            </div>
+            <div class="field">
+              <label for="opt-min-h">Min Height (px)</label>
+              <input type="number" id="opt-min-h" min="32" max="1000" />
+            </div>
+            <div class="field">
+              <label for="opt-max-dim">Max Upload Dim (px)</label>
+              <input type="number" id="opt-max-dim" min="512" max="2560" step="64" />
+            </div>
+            <div class="field">
+              <label for="opt-quality">JPEG Quality</label>
+              <input type="number" id="opt-quality" min="0.4" max="0.98" step="0.02" />
+            </div>
+          </div>
+
+          <label class="inline-check">
+            <input type="checkbox" id="opt-slice-tall" />
+            <span>Automatically slice tall webtoon / manhwa strips with overlap deduplication</span>
+          </label>
+
+          <div class="grid-3">
+            <div class="field">
+              <label for="opt-tall-ratio">Tall Aspect Ratio Trigger (H/W)</label>
+              <input type="number" id="opt-tall-ratio" min="1.5" max="6" step="0.1" />
+            </div>
+            <div class="field">
+              <label for="opt-slice-h">Max Slice Height (px)</label>
+              <input type="number" id="opt-slice-h" min="800" max="3200" step="100" />
+            </div>
+            <div class="field">
+              <label for="opt-slice-overlap">Slice Overlap (px)</label>
+              <input type="number" id="opt-slice-overlap" min="60" max="400" step="20" />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SITE RULES & SHORTCUTS -->
+      <section class="panel" id="tab-sites">
+        <div class="panel-hdr">
+          <div>
+            <h1>Site Rules &amp; Shortcuts</h1>
+            <p>Control where OmniTorii automatically translates or stays completely hidden.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="grid-2">
+            <div class="field">
+              <label for="opt-auto-domains">Always Auto-Translate Domains (one per line)</label>
+              <textarea id="opt-auto-domains" rows="6" placeholder="mangadex.org&#10;comic.naver.com&#10;rawkuma.com"></textarea>
+            </div>
+            <div class="field">
+              <label for="opt-disabled-domains">Disabled Domains (no hover button / auto-translate)</label>
+              <textarea id="opt-disabled-domains" rows="6" placeholder="docs.google.com&#10;figma.com"></textarea>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Keyboard Shortcuts</h2>
+          <div class="shortcut-list">
+            <div class="shortcut-row">
+              <span>Crop &amp; translate any region on screen</span>
+              <kbd>Alt + Shift + S</kbd>
+            </div>
+            <div class="shortcut-row">
+              <span>Translate all qualifying images on page</span>
+              <kbd>Alt + Shift + A</kbd>
+            </div>
+            <div class="shortcut-row">
+              <span>Toggle translated overlays (Original / Translated)</span>
+              <kbd>Alt + Shift + H</kbd>
+            </div>
+          </div>
+          <p class="hint">Customize shortcuts anytime at <code>chrome://extensions/shortcuts</code>.</p>
+        </div>
+      </section>
+
+      <!-- TAB 5: DIAGNOSTICS & BACKUP -->
+      <section class="panel" id="tab-logs">
+        <div class="panel-hdr">
+          <div>
+            <h1>Diagnostics &amp; Backup</h1>
+            <p>Inspect recent OmniRoute calls, latencies, detected blocks, and back up your setup.</p>
+          </div>
+          <div class="hdr-actions">
+            <button class="btn" id="btn-export-settings" type="button">Export JSON</button>
+            <button class="btn" id="btn-import-settings" type="button">Import JSON</button>
+            <input type="file" id="import-file-input" accept="application/json" hidden />
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="row-between">
+            <h2>Recent OmniRoute Requests</h2>
+            <div class="hdr-actions">
+              <button class="btn small" id="btn-refresh-logs" type="button">Refresh</button>
+              <button class="btn small danger" id="btn-clear-logs" type="button">Clear Logs</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="logs-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Site</th>
+                  <th>Model / Mode</th>
+                  <th>Blocks</th>
+                  <th>Latency</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="logs-tbody">
+                <tr><td colspan="6" class="empty-cell">No requests logged yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="options.js"></script>
+</body>
+</html>

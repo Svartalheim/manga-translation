@@ -1,0 +1,882 @@
+(function () {
+  if (globalThis.__OMNITORII__?.controllerReady) return;
+  const OT = (globalThis.__OMNITORII__ = globalThis.__OMNITORII__ || {});
+
+  let settings = null;
+  let overlaysVisible = true;
+  let batchCancelled = false;
+  let batchRunning = false;
+  let batchProgress = { done: 0, total: 0, errors: 0 };
+
+  // Map<HTMLElement, ItemState>
+  // ItemState: { el, status: 'idle'|'translating'|'done'|'error', sourceInfo, regions, meta, overlayCanvas, toolbarEl, hiddenOriginal: false, errorMsg }
+  const items = new Map();
+  let hoveredEl = null;
+  let hideToolbarTimer = null;
+
+  // Shadow DOM root anchored at top-left of document for smooth scroll-synced overlays
+  let overlayShadow = null;
+  let overlayLayer = null;
+  let floatingToolbar = null;
+  let batchHud = null;
+  let intersectionObserver = null;
+  let resizeObserver = null;
+  let syncRaf = null;
+
+  const TORII_ICON_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M5 10h14"/><path d="M7 6v14"/><path d="M17 6v14"/><path d="M12 6v4"/></svg>`;
+
+  function ensureOverlayShadow() {
+    if (overlayShadow) return overlayShadow;
+
+    let host = document.getElementById('omnitorii-overlay-host');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'omnitorii-overlay-host';
+      document.documentElement.appendChild(host);
+    }
+    overlayShadow = host.shadowRoot || host.attachShadow({ mode: 'open' });
+    overlayShadow.innerHTML = '';
+
+    const style = document.createElement('style');
+    style.textContent = `
+      :host {
+        all: initial;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      }
+      * { box-sizing: border-box; }
+      .layer {
+        position: absolute;
+        top: 0;
+        left: 0;
+        pointer-events: none;
+      }
+      .ot-overlay-canvas {
+        position: absolute;
+        pointer-events: none;
+        transition: opacity 0.18s ease;
+        image-rendering: auto;
+      }
+      .ot-toolbar {
+        position: absolute;
+        pointer-events: auto;
+        display: none;
+        align-items: center;
+        gap: 4px;
+        padding: 4px 6px;
+        border-radius: 999px;
+        background: rgba(15, 23, 42, 0.90);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        box-shadow: 0 10px 26px rgba(0, 0, 0, 0.42);
+        backdrop-filter: blur(10px);
+        z-index: 10;
+        user-select: none;
+      }
+      .ot-toolbar.visible { display: flex; }
+      .ot-tbtn {
+        appearance: none;
+        border: none;
+        background: transparent;
+        color: #f1f5f9;
+        font-size: 12px;
+        font-weight: 600;
+        padding: 4px 9px;
+        border-radius: 999px;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        white-space: nowrap;
+        transition: background 0.14s ease, color 0.14s ease;
+      }
+      .ot-tbtn:hover { background: rgba(99, 102, 241, 0.28); color: #ffffff; }
+      .ot-tbtn.primary {
+        background: linear-gradient(135deg, #6366f1, #ec4899);
+        color: #ffffff;
+        padding: 4px 11px;
+      }
+      .ot-tbtn.primary:hover { filter: brightness(1.08); }
+      .ot-tbtn.icon-only { padding: 4px 7px; }
+      .ot-tbtn.active { background: rgba(99, 102, 241, 0.42); color: #c7d2fe; }
+      .ot-tbtn.danger:hover { background: rgba(239, 68, 68, 0.28); color: #fecaca; }
+      .ot-spinner {
+        width: 13px;
+        height: 13px;
+        border: 2px solid rgba(255,255,255,0.28);
+        border-top-color: #a5b4fc;
+        border-radius: 50%;
+        animation: ot-spin 0.75s linear infinite;
+      }
+      .ot-status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11px;
+        font-weight: 600;
+        color: #e2e8f0;
+        padding: 3px 8px;
+      }
+      @keyframes ot-spin { to { transform: rotate(360deg); } }
+    `;
+    overlayShadow.appendChild(style);
+
+    overlayLayer = document.createElement('div');
+    overlayLayer.className = 'layer';
+    overlayShadow.appendChild(overlayLayer);
+
+    floatingToolbar = document.createElement('div');
+    floatingToolbar.className = 'ot-toolbar';
+    floatingToolbar.addEventListener('mouseenter', () => {
+      if (hideToolbarTimer) {
+        clearTimeout(hideToolbarTimer);
+        hideToolbarTimer = null;
+      }
+    });
+    floatingToolbar.addEventListener('mouseleave', () => {
+      scheduleHideToolbar();
+    });
+    overlayLayer.appendChild(floatingToolbar);
+
+    return overlayShadow;
+  }
+
+  function ensureBatchHud() {
+    if (batchHud) return batchHud;
+    const uiShadow = OT.getUiShadowRoot();
+    const style = document.createElement('style');
+    style.textContent = `
+      .ot-hud {
+        position: fixed;
+        right: 18px;
+        bottom: 18px;
+        width: 290px;
+        background: rgba(15, 23, 42, 0.95);
+        color: #f8fafc;
+        border: 1px solid rgba(129, 140, 248, 0.35);
+        border-radius: 14px;
+        padding: 12px 14px;
+        box-shadow: 0 18px 44px rgba(0, 0, 0, 0.52);
+        backdrop-filter: blur(12px);
+        pointer-events: auto;
+        display: none;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .ot-hud.visible { display: flex; }
+      .ot-hud-top { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 700; }
+      .ot-hud-bar { height: 6px; background: #1e293b; border-radius: 999px; overflow: hidden; }
+      .ot-hud-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #6366f1, #ec4899); transition: width 0.25s ease; }
+      .ot-hud-actions { display: flex; gap: 6px; justify-content: flex-end; }
+      .ot-hud-btn {
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        background: #1e293b;
+        color: #f1f5f9;
+        font-size: 11px;
+        font-weight: 600;
+        padding: 4px 10px;
+        border-radius: 7px;
+        cursor: pointer;
+      }
+      .ot-hud-btn:hover { background: #334155; }
+      .ot-hud-btn.danger { background: rgba(153, 27, 27, 0.7); border-color: rgba(248,113,113,0.4); }
+    `;
+    uiShadow.appendChild(style);
+
+    batchHud = document.createElement('div');
+    batchHud.className = 'ot-hud';
+    batchHud.innerHTML = `
+      <div class="ot-hud-top">
+        <span id="ot-hud-title">OmniTorii Batch</span>
+        <span id="ot-hud-count">0 / 0</span>
+      </div>
+      <div class="ot-hud-bar"><div class="ot-hud-fill" id="ot-hud-fill"></div></div>
+      <div class="ot-hud-actions" id="ot-hud-actions"></div>
+    `;
+    uiShadow.appendChild(batchHud);
+    return batchHud;
+  }
+
+  function updateBatchHud() {
+    const hud = ensureBatchHud();
+    const title = hud.querySelector('#ot-hud-title');
+    const count = hud.querySelector('#ot-hud-count');
+    const fill = hud.querySelector('#ot-hud-fill');
+    const actions = hud.querySelector('#ot-hud-actions');
+
+    const pct = batchProgress.total > 0 ? Math.round((batchProgress.done / batchProgress.total) * 100) : 0;
+    count.textContent = `${batchProgress.done} / ${batchProgress.total}`;
+    fill.style.width = `${pct}%`;
+
+    if (batchRunning) {
+      hud.classList.add('visible');
+      title.textContent = 'Translating page...';
+      actions.innerHTML = `<button class="ot-hud-btn danger" id="ot-hud-stop">Stop</button>`;
+      actions.querySelector('#ot-hud-stop')?.addEventListener('click', () => {
+        batchCancelled = true;
+        OT.showToast('Stopping batch translation...', 'info', 2000);
+      });
+    } else if (batchProgress.total > 0) {
+      hud.classList.add('visible');
+      title.textContent = batchCancelled
+        ? 'Batch stopped'
+        : batchProgress.errors > 0
+          ? `Done (${batchProgress.errors} failed)`
+          : 'Chapter translated!';
+      actions.innerHTML = `
+        <button class="ot-hud-btn" id="ot-hud-zip">Download ZIP</button>
+        <button class="ot-hud-btn" id="ot-hud-hide">Dismiss</button>
+      `;
+      actions.querySelector('#ot-hud-zip')?.addEventListener('click', downloadAllAsZip);
+      actions.querySelector('#ot-hud-hide')?.addEventListener('click', () => {
+        hud.classList.remove('visible');
+      });
+    } else {
+      hud.classList.remove('visible');
+    }
+  }
+
+  async function loadCurrentSettings() {
+    try {
+      const res = await OT.sendMessage({ type: OT.MSG.GET_SETTINGS });
+      if (res?.ok && res.settings) {
+        settings = res.settings;
+      }
+    } catch {
+      // Fallback defaults if background not reachable yet
+    }
+    return settings || {};
+  }
+
+  function isDomainDisabled() {
+    const host = location.hostname.toLowerCase();
+    return (settings?.disabledDomains || []).some((d) => host === d || host.endsWith(`.${d}`));
+  }
+
+  function isAutoTranslateActive() {
+    if (isDomainDisabled()) return false;
+    if (settings?.autoTranslate) return true;
+    const host = location.hostname.toLowerCase();
+    return (settings?.autoTranslateDomains || []).some((d) => host === d || host.endsWith(`.${d}`));
+  }
+
+  function isEligibleElement(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.closest('#omnitorii-overlay-host, #omnitorii-ui-host, #omnitorii-editor-host')) return false;
+
+    const minW = settings?.minImageWidth || 180;
+    const minH = settings?.minImageHeight || 180;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < minW || rect.height < minH) return false;
+
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+
+    if (el instanceof HTMLImageElement) {
+      if (!el.complete || el.naturalWidth < minW * 0.7 || el.naturalHeight < minH * 0.7) return false;
+      return Boolean(el.currentSrc || el.src);
+    }
+    if (el instanceof HTMLCanvasElement) {
+      return el.width >= minW && el.height >= minH;
+    }
+    return false;
+  }
+
+  function getOrCreateState(el) {
+    let state = items.get(el);
+    if (!state) {
+      state = {
+        el,
+        status: 'idle',
+        renderMode: 'ai-redraw',
+        sourceInfo: null,
+        redrawnImg: null,
+        regions: [], // Overlay regions (or manual touch-up boxes when redrawnImg is set)
+        transcriptRegions: [], // Guided OCR/translation transcript for reference
+        meta: null,
+        overlayCanvas: null,
+        peekingOriginal: false,
+        errorMsg: ''
+      };
+      items.set(el, state);
+      resizeObserver?.observe(el);
+    }
+    return state;
+  }
+
+  function positionOverlayForState(state) {
+    if (!state.overlayCanvas) return;
+    if (!state.el.isConnected) {
+      state.overlayCanvas.remove();
+      state.overlayCanvas = null;
+      return;
+    }
+    const rect = state.el.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) {
+      state.overlayCanvas.style.display = 'none';
+      return;
+    }
+    state.overlayCanvas.style.display = 'block';
+    state.overlayCanvas.style.left = `${rect.left + window.scrollX}px`;
+    state.overlayCanvas.style.top = `${rect.top + window.scrollY}px`;
+    state.overlayCanvas.style.width = `${rect.width}px`;
+    state.overlayCanvas.style.height = `${rect.height}px`;
+    state.overlayCanvas.style.opacity =
+      overlaysVisible && !state.peekingOriginal ? '1' : '0';
+  }
+
+  function positionToolbarForEl(el) {
+    if (!floatingToolbar || !el || !el.isConnected) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 40) {
+      floatingToolbar.classList.remove('visible');
+      return;
+    }
+    const top = Math.max(4, rect.top + window.scrollY + 8);
+    const rightEdge = rect.right + window.scrollX - 8;
+    floatingToolbar.classList.add('visible');
+    const tbW = floatingToolbar.offsetWidth || 120;
+    const left = Math.max(rect.left + window.scrollX + 6, rightEdge - tbW);
+    floatingToolbar.style.top = `${top}px`;
+    floatingToolbar.style.left = `${left}px`;
+  }
+
+  function scheduleSyncPositions() {
+    if (syncRaf) return;
+    syncRaf = requestAnimationFrame(() => {
+      syncRaf = null;
+      for (const state of items.values()) {
+        if (state.overlayCanvas) positionOverlayForState(state);
+      }
+      if (hoveredEl && floatingToolbar?.classList.contains('visible')) {
+        positionToolbarForEl(hoveredEl);
+      }
+    });
+  }
+
+  function renderToolbarFor(el) {
+    if (!el || !settings) return;
+    ensureOverlayShadow();
+    const state = getOrCreateState(el);
+
+    if (state.status === 'translating') {
+      floatingToolbar.innerHTML = `
+        <span class="ot-status-pill">
+          <span class="ot-spinner"></span>
+          <span>Translating...</span>
+        </span>
+      `;
+    } else if (state.status === 'done') {
+      floatingToolbar.innerHTML = `
+        <button class="ot-tbtn icon-only${state.peekingOriginal ? ' active' : ''}" data-act="peek" title="Compare Original / Translated">
+          ${state.peekingOriginal ? 'Original' : 'Translated'}
+        </button>
+        <button class="ot-tbtn icon-only" data-act="edit" title="Open Visual Editor">Edit</button>
+        <button class="ot-tbtn icon-only" data-act="retranslate" title="Re-translate (bypass cache)">↻</button>
+        <button class="ot-tbtn icon-only" data-act="download" title="Download PNG">⬇</button>
+        <button class="ot-tbtn icon-only danger" data-act="clear" title="Remove overlay">✕</button>
+      `;
+    } else if (state.status === 'error') {
+      floatingToolbar.innerHTML = `
+        <button class="ot-tbtn primary" data-act="translate" title="${OT.escapeHtml(state.errorMsg)}">
+          ${TORII_ICON_SVG}<span>Retry</span>
+        </button>
+      `;
+    } else {
+      floatingToolbar.innerHTML = `
+        <button class="ot-tbtn primary" data-act="translate" title="Translate image via OmniRoute">
+          ${TORII_ICON_SVG}<span>Translate</span>
+        </button>
+      `;
+    }
+
+    floatingToolbar.querySelectorAll('[data-act]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const act = btn.dataset.act;
+        if (act === 'translate') translateElement(el, { bypassCache: false });
+        else if (act === 'retranslate') translateElement(el, { bypassCache: true });
+        else if (act === 'peek') {
+          state.peekingOriginal = !state.peekingOriginal;
+          positionOverlayForState(state);
+          renderToolbarFor(el);
+        } else if (act === 'edit') {
+          openEditorForState(state);
+        } else if (act === 'download') {
+          downloadSingleState(state);
+        } else if (act === 'clear') {
+          clearState(state);
+          renderToolbarFor(el);
+        }
+      });
+    });
+
+    positionToolbarForEl(el);
+  }
+
+  function scheduleHideToolbar() {
+    if (hideToolbarTimer) clearTimeout(hideToolbarTimer);
+    hideToolbarTimer = setTimeout(() => {
+      if (floatingToolbar) floatingToolbar.classList.remove('visible');
+      hoveredEl = null;
+    }, 240);
+  }
+
+  function renderOverlayForState(state) {
+    ensureOverlayShadow();
+    if (!state.overlayCanvas) {
+      const c = document.createElement('canvas');
+      c.className = 'ot-overlay-canvas';
+      overlayLayer.appendChild(c);
+      state.overlayCanvas = c;
+    }
+
+    const rect = state.el.getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const targetW = Math.min(state.sourceInfo.fullWidth, Math.max(Math.round(rect.width * dpr), 600));
+    const ratio = state.sourceInfo.fullHeight / state.sourceInfo.fullWidth;
+    state.overlayCanvas.width = Math.max(1, targetW);
+    state.overlayCanvas.height = Math.max(1, Math.round(targetW * ratio));
+
+    OT.renderTranslatedCanvas({
+      sourceImg: state.sourceInfo.image,
+      redrawnImg: state.redrawnImg,
+      regions: state.regions,
+      settings,
+      canvas: state.overlayCanvas,
+      includeBaseImage: false
+    });
+
+    positionOverlayForState(state);
+  }
+
+  function openEditorForState(state) {
+    if (!state?.sourceInfo) return;
+    OT.openEditorModal({
+      sourceInfo: state.sourceInfo,
+      redrawnImg: state.redrawnImg,
+      regions: state.regions,
+      settings,
+      onSave: (updatedRegions) => {
+        state.regions = updatedRegions;
+        state.peekingOriginal = false;
+        renderOverlayForState(state);
+        OT.showToast('Updated translation overlay', 'success', 1800);
+      }
+    });
+  }
+
+  async function downloadSingleState(state) {
+    if (!state?.sourceInfo) return;
+    try {
+      const blob = await OT.exportTranslatedPngBlob(
+        state.sourceInfo,
+        state.regions,
+        settings,
+        state.redrawnImg
+      );
+      OT.downloadBlob(blob, `omnitorii-page-${Date.now()}.png`);
+    } catch (err) {
+      OT.showToast(`Download failed: ${err.message}`, 'error');
+    }
+  }
+
+  function clearState(state) {
+    if (state.overlayCanvas) {
+      state.overlayCanvas.remove();
+      state.overlayCanvas = null;
+    }
+    state.status = 'idle';
+    state.redrawnImg = null;
+    state.regions = [];
+    state.transcriptRegions = [];
+    state.peekingOriginal = false;
+    state.errorMsg = '';
+  }
+
+  async function translateElement(el, { bypassCache = false, silent = false } = {}) {
+    if (!settings) await loadCurrentSettings();
+    const state = getOrCreateState(el);
+    if (state.status === 'translating') return false;
+
+    state.status = 'translating';
+    state.errorMsg = '';
+    if (hoveredEl === el) renderToolbarFor(el);
+
+    try {
+      const sourceInfo = await OT.acquireUntaintedSource(el);
+      state.sourceInfo = sourceInfo;
+
+      const payload = OT.prepareSlicesPayload(sourceInfo, settings);
+      const res = await OT.sendMessage({
+        type: OT.MSG.TRANSLATE_IMAGE,
+        ...payload,
+        sourceUrl: el.currentSrc || el.src || location.href,
+        bypassCache
+      });
+
+      if (!res?.ok) {
+        throw new Error(res?.error || 'Translation request failed');
+      }
+
+      state.renderMode = res.renderMode || 'overlay';
+      state.meta = res;
+      state.peekingOriginal = false;
+
+      if (state.renderMode === 'ai-redraw') {
+        state.redrawnImg = res.unchanged
+          ? null
+          : await OT.stitchRedrawnSlices(sourceInfo, res.redrawnSlices);
+        state.transcriptRegions = res.regions || [];
+        // Keep manual touch-up boxes empty initially so text isn't statically drawn over AI artwork
+        state.regions = [];
+      } else {
+        state.redrawnImg = null;
+        state.regions = res.regions || [];
+        state.transcriptRegions = state.regions;
+      }
+
+      state.status = 'done';
+      if (state.redrawnImg || state.regions.length > 0) {
+        renderOverlayForState(state);
+      }
+      if (hoveredEl === el) renderToolbarFor(el);
+
+      if (!silent) {
+        const cacheTag = res.cached ? ' (cached)' : '';
+        if (state.renderMode === 'ai-redraw') {
+          if (!state.redrawnImg) {
+            OT.showToast('No translatable text detected — kept original image.', 'info', 2400);
+          } else {
+            OT.showToast(
+              `AI Redrawn via ${res.modelUsed || 'OmniRoute'} in ${res.latencyMs || 0}ms${cacheTag}`,
+              'success',
+              2600
+            );
+          }
+        } else if (state.regions.length === 0) {
+          OT.showToast('No translatable text detected in this image.', 'info', 2400);
+        } else {
+          OT.showToast(
+            `Translated ${state.regions.length} block(s) via ${res.modelUsed || 'OmniRoute'} in ${res.latencyMs || 0}ms${cacheTag}`,
+            'success',
+            2400
+          );
+        }
+      }
+      return true;
+    } catch (err) {
+      state.status = 'error';
+      state.errorMsg = err?.message || 'Translation failed';
+      if (hoveredEl === el) renderToolbarFor(el);
+      if (!silent) {
+        OT.showToast(state.errorMsg, 'error', 4600);
+      }
+      return false;
+    }
+  }
+
+  function getEligibleElementsSorted() {
+    const candidates = Array.from(document.querySelectorAll('img, canvas')).filter(isEligibleElement);
+    candidates.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      const dy = (ra.top + window.scrollY) - (rb.top + window.scrollY);
+      if (Math.abs(dy) > 40) return dy;
+      return (ra.left + window.scrollX) - (rb.left + window.scrollX);
+    });
+    return candidates;
+  }
+
+  async function translateAllOnPage() {
+    if (batchRunning) {
+      OT.showToast('Batch translation is already running', 'info', 2000);
+      return;
+    }
+    if (!settings) await loadCurrentSettings();
+
+    const targets = getEligibleElementsSorted().filter((el) => {
+      const st = items.get(el);
+      return !st || st.status !== 'done';
+    });
+
+    if (targets.length === 0) {
+      OT.showToast('No untranslated qualifying images found on this page.', 'info', 2600);
+      return;
+    }
+
+    batchRunning = true;
+    batchCancelled = false;
+    batchProgress = { done: 0, total: targets.length, errors: 0 };
+    updateBatchHud();
+
+    const concurrency = Math.min(4, Math.max(1, Number(settings.maxConcurrency) || 2));
+    let cursor = 0;
+
+    async function worker() {
+      while (cursor < targets.length && !batchCancelled) {
+        const el = targets[cursor++];
+        if (!el.isConnected) {
+          batchProgress.done++;
+          updateBatchHud();
+          continue;
+        }
+        const ok = await translateElement(el, { silent: true });
+        batchProgress.done++;
+        if (!ok) batchProgress.errors++;
+        updateBatchHud();
+      }
+    }
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, () => worker()));
+
+    batchRunning = false;
+    updateBatchHud();
+
+    if (!batchCancelled) {
+      OT.showToast(
+        `Finished translating ${batchProgress.done - batchProgress.errors}/${batchProgress.total} images!`,
+        batchProgress.errors > 0 ? 'info' : 'success',
+        3200
+      );
+    }
+  }
+
+  async function downloadAllAsZip() {
+    const doneStates = Array.from(items.values())
+      .filter((s) => s.status === 'done' && s.sourceInfo && s.el.isConnected)
+      .sort((a, b) => {
+        const ra = a.el.getBoundingClientRect();
+        const rb = b.el.getBoundingClientRect();
+        return (ra.top + window.scrollY) - (rb.top + window.scrollY);
+      });
+
+    if (doneStates.length === 0) {
+      OT.showToast('No translated images to export yet.', 'info', 2200);
+      return;
+    }
+
+    OT.showToast(`Packaging ${doneStates.length} page(s) into ZIP...`, 'info', 2500);
+    try {
+      const files = [];
+      for (let i = 0; i < doneStates.length; i++) {
+        const blob = await OT.exportTranslatedPngBlob(
+          doneStates[i].sourceInfo,
+          doneStates[i].regions,
+          settings,
+          doneStates[i].redrawnImg
+        );
+        const buf = await blob.arrayBuffer();
+        const num = String(i + 1).padStart(3, '0');
+        files.push({ name: `page-${num}.png`, bytes: new Uint8Array(buf) });
+      }
+      const zipBlob = OT.buildZipBlob(files);
+      const safeHost = location.hostname.replace(/[^a-z0-9.-]/gi, '_') || 'chapter';
+      OT.downloadBlob(zipBlob, `omnitorii-${safeHost}-${Date.now()}.zip`);
+      OT.showToast(`Downloaded ZIP with ${files.length} translated image(s)!`, 'success', 2600);
+    } catch (err) {
+      OT.showToast(`ZIP export failed: ${err.message}`, 'error');
+    }
+  }
+
+  function toggleAllOverlays() {
+    overlaysVisible = !overlaysVisible;
+    for (const state of items.values()) {
+      if (state.overlayCanvas) positionOverlayForState(state);
+    }
+    OT.showToast(overlaysVisible ? 'Showing translated overlays' : 'Showing original images', 'info', 1600);
+    return overlaysVisible;
+  }
+
+  function clearAllOverlays() {
+    batchCancelled = true;
+    for (const state of items.values()) {
+      clearState(state);
+    }
+    batchProgress = { done: 0, total: 0, errors: 0 };
+    if (batchHud) batchHud.classList.remove('visible');
+    OT.showToast('Cleared translated overlays on this page', 'info', 1800);
+  }
+
+  // Auto-translate scroll observer
+  function setupAutoTranslateObserver() {
+    if (intersectionObserver) {
+      intersectionObserver.disconnect();
+      intersectionObserver = null;
+    }
+    if (!isAutoTranslateActive()) return;
+
+    intersectionObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const el = entry.target;
+          intersectionObserver?.unobserve(el);
+          if (!isEligibleElement(el)) continue;
+          const st = items.get(el);
+          if (!st || st.status === 'idle') {
+            translateElement(el, { silent: true });
+          }
+        }
+      },
+      { rootMargin: '450px 0px' }
+    );
+
+    for (const el of document.querySelectorAll('img, canvas')) {
+      if (isEligibleElement(el)) {
+        const st = items.get(el);
+        if (!st || st.status === 'idle') {
+          intersectionObserver.observe(el);
+        }
+      }
+    }
+  }
+
+  function attachGlobalListeners() {
+    resizeObserver = new ResizeObserver(() => scheduleSyncPositions());
+    window.addEventListener('resize', scheduleSyncPositions, { passive: true });
+    // Capture scroll inside nested scroll containers as well
+    window.addEventListener('scroll', scheduleSyncPositions, { passive: true, capture: true });
+
+    // Hover detection for floating Torii-style pill
+    document.addEventListener(
+      'mouseover',
+      (e) => {
+        if (!settings?.showHoverButton || isDomainDisabled()) return;
+        const target = e.target;
+        if (!(target instanceof HTMLImageElement || target instanceof HTMLCanvasElement)) return;
+        if (!isEligibleElement(target)) return;
+
+        if (hideToolbarTimer) {
+          clearTimeout(hideToolbarTimer);
+          hideToolbarTimer = null;
+        }
+        hoveredEl = target;
+        renderToolbarFor(target);
+      },
+      { passive: true }
+    );
+
+    document.addEventListener(
+      'mouseout',
+      (e) => {
+        if (!hoveredEl || e.target !== hoveredEl) return;
+        scheduleHideToolbar();
+      },
+      { passive: true }
+    );
+
+    // Watch for lazy-loaded manga/webtoon images appended on scroll
+    const mo = new MutationObserver((mutations) => {
+      if (!isAutoTranslateActive()) return;
+      for (const mut of mutations) {
+        for (const node of mut.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          const imgs =
+            node instanceof HTMLImageElement || node instanceof HTMLCanvasElement
+              ? [node]
+              : Array.from(node.querySelectorAll?.('img, canvas') || []);
+          for (const el of imgs) {
+            if (el instanceof HTMLImageElement && !el.complete) {
+              el.addEventListener(
+                'load',
+                () => {
+                  if (isEligibleElement(el)) intersectionObserver?.observe(el);
+                },
+                { once: true }
+              );
+            } else if (isEligibleElement(el)) {
+              intersectionObserver?.observe(el);
+            }
+          }
+        }
+      }
+    });
+    mo.observe(document.documentElement, { childList: true, subtree: true });
+  }
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    (async () => {
+      switch (msg?.type) {
+        case OT.MSG.SETTINGS_UPDATED: {
+          settings = msg.settings;
+          // Re-render existing overlays with new typography/cleaning preferences
+          for (const state of items.values()) {
+            if (state.status === 'done' && state.sourceInfo) {
+              renderOverlayForState(state);
+            }
+          }
+          setupAutoTranslateObserver();
+          return { ok: true };
+        }
+
+        case OT.MSG.CMD_TRANSLATE_ALL:
+          translateAllOnPage();
+          return { ok: true };
+
+        case OT.MSG.CMD_STOP_BATCH:
+          batchCancelled = true;
+          return { ok: true };
+
+        case OT.MSG.CMD_START_CROP:
+          OT.startCropTool(async () => (settings || (await loadCurrentSettings())));
+          return { ok: true };
+
+        case OT.MSG.CMD_TOGGLE_OVERLAYS:
+          return { ok: true, overlaysVisible: toggleAllOverlays() };
+
+        case OT.MSG.CMD_CLEAR_PAGE:
+          clearAllOverlays();
+          return { ok: true };
+
+        case OT.MSG.CMD_DOWNLOAD_ZIP:
+          downloadAllAsZip();
+          return { ok: true };
+
+        case OT.MSG.CMD_TRANSLATE_SRC: {
+          const imgs = Array.from(document.querySelectorAll('img'));
+          const match = imgs.find((i) => i.currentSrc === msg.srcUrl || i.src === msg.srcUrl);
+          if (match) {
+            translateElement(match, { bypassCache: false });
+            return { ok: true };
+          }
+          OT.showToast('Could not locate clicked image on page. Try Crop & Translate.', 'info');
+          return { ok: false };
+        }
+
+        case OT.MSG.CMD_GET_PAGE_STATUS: {
+          const eligibleCount = getEligibleElementsSorted().length;
+          let translatedCount = 0;
+          let translatingCount = 0;
+          for (const st of items.values()) {
+            if (st.status === 'done' && st.el.isConnected) translatedCount++;
+            if (st.status === 'translating') translatingCount++;
+          }
+          return {
+            ok: true,
+            hostname: location.hostname,
+            eligibleCount,
+            translatedCount,
+            translatingCount,
+            overlaysVisible,
+            batchRunning
+          };
+        }
+
+        default:
+          return { ok: false };
+      }
+    })()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  });
+
+  async function init() {
+    await loadCurrentSettings();
+    attachGlobalListeners();
+    setupAutoTranslateObserver();
+  }
+
+  init();
+  OT.controllerReady = true;
+})();

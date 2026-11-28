@@ -1,0 +1,166 @@
+(function () {
+  if (globalThis.__OMNITORII__?.utilsReady) return;
+  const OT = (globalThis.__OMNITORII__ = globalThis.__OMNITORII__ || {});
+
+  OT.MSG = {
+    GET_SETTINGS: 'OMNITORII_GET_SETTINGS',
+    SAVE_SETTINGS: 'OMNITORII_SAVE_SETTINGS',
+    TEST_CONNECTION: 'OMNITORII_TEST_CONNECTION',
+    FETCH_MODELS: 'OMNITORII_FETCH_MODELS',
+    FETCH_IMAGE_DATA_URL: 'OMNITORII_FETCH_IMAGE_DATA_URL',
+    TRANSLATE_IMAGE: 'OMNITORII_TRANSLATE_IMAGE',
+    CAPTURE_VISIBLE_TAB: 'OMNITORII_CAPTURE_VISIBLE_TAB',
+    CLEAR_TAB_CONTEXT: 'OMNITORII_CLEAR_TAB_CONTEXT',
+    GET_LOGS: 'OMNITORII_GET_LOGS',
+    CLEAR_LOGS: 'OMNITORII_CLEAR_LOGS',
+
+    CMD_TRANSLATE_ALL: 'OMNITORII_CMD_TRANSLATE_ALL',
+    CMD_STOP_BATCH: 'OMNITORII_CMD_STOP_BATCH',
+    CMD_START_CROP: 'OMNITORII_CMD_START_CROP',
+    CMD_TOGGLE_OVERLAYS: 'OMNITORII_CMD_TOGGLE_OVERLAYS',
+    CMD_CLEAR_PAGE: 'OMNITORII_CMD_CLEAR_PAGE',
+    CMD_DOWNLOAD_ZIP: 'OMNITORII_CMD_DOWNLOAD_ZIP',
+    CMD_TRANSLATE_SRC: 'OMNITORII_CMD_TRANSLATE_SRC',
+    CMD_GET_PAGE_STATUS: 'OMNITORII_CMD_GET_PAGE_STATUS',
+    SETTINGS_UPDATED: 'OMNITORII_SETTINGS_UPDATED'
+  };
+
+  OT.sendMessage = function sendMessage(payload) {
+    return new Promise((resolve, reject) => {
+      try {
+        chrome.runtime.sendMessage(payload, (response) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+            return;
+          }
+          resolve(response);
+        });
+      } catch (err) {
+        reject(err);
+      }
+    });
+  };
+
+  OT.clamp = function clamp(value, min, max) {
+    return Math.max(min, Math.min(max, value));
+  };
+
+  OT.hashString = function hashString(str) {
+    let hash = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      hash ^= str.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(36);
+  };
+
+  OT.escapeHtml = function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  };
+
+  OT.downloadBlob = function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      a.remove();
+      URL.revokeObjectURL(url);
+    }, 1000);
+  };
+
+  OT.dataUrlToUint8Array = function dataUrlToUint8Array(dataUrl) {
+    const base64 = dataUrl.split(',')[1] || '';
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  };
+
+  OT.getUiShadowRoot = function getUiShadowRoot() {
+    let host = document.getElementById('omnitorii-ui-host');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'omnitorii-ui-host';
+      document.documentElement.appendChild(host);
+    }
+    if (!host.shadowRoot) {
+      const shadow = host.attachShadow({ mode: 'open' });
+      const style = document.createElement('style');
+      style.textContent = `
+        :host {
+          all: initial;
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+        }
+        * { box-sizing: border-box; }
+        .ot-toast-stack {
+          position: fixed;
+          bottom: 20px;
+          left: 50%;
+          transform: translateX(-50%);
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          pointer-events: none;
+          z-index: 2147483647;
+        }
+        .ot-toast {
+          background: rgba(15, 23, 42, 0.94);
+          color: #f8fafc;
+          border: 1px solid rgba(148, 163, 184, 0.25);
+          padding: 9px 16px;
+          border-radius: 10px;
+          font-size: 13px;
+          font-weight: 500;
+          box-shadow: 0 12px 30px rgba(0,0,0,0.35);
+          backdrop-filter: blur(10px);
+          max-width: 460px;
+          text-align: center;
+          transition: opacity 0.25s ease, transform 0.25s ease;
+        }
+        .ot-toast.error {
+          background: rgba(127, 29, 29, 0.95);
+          border-color: rgba(248, 113, 113, 0.45);
+          color: #fee2e2;
+        }
+        .ot-toast.success {
+          background: rgba(6, 78, 59, 0.95);
+          border-color: rgba(52, 211, 153, 0.45);
+          color: #d1fae5;
+        }
+      `;
+      shadow.appendChild(style);
+      const toastStack = document.createElement('div');
+      toastStack.className = 'ot-toast-stack';
+      toastStack.id = 'ot-toast-stack';
+      shadow.appendChild(toastStack);
+    }
+    return host.shadowRoot;
+  };
+
+  OT.showToast = function showToast(message, type = 'info', durationMs = 3400) {
+    const shadow = OT.getUiShadowRoot();
+    const stack = shadow.getElementById('ot-toast-stack');
+    if (!stack) return;
+    const toast = document.createElement('div');
+    toast.className = `ot-toast ${type}`;
+    toast.textContent = message;
+    stack.appendChild(toast);
+    setTimeout(() => {
+      toast.style.opacity = '0';
+      toast.style.transform = 'translateY(6px)';
+      setTimeout(() => toast.remove(), 260);
+    }, durationMs);
+  };
+
+  OT.utilsReady = true;
+})();

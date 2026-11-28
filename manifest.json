@@ -1,0 +1,76 @@
+{
+  "manifest_version": 3,
+  "name": "OmniTorii — Image & Manga Translator",
+  "short_name": "OmniTorii",
+  "version": "1.0.0",
+  "description": "Torii-style in-place image, manga, and webtoon translator powered by your own OmniRoute AI provider.",
+  "icons": {
+    "16": "assets/icon-16.png",
+    "32": "assets/icon-32.png",
+    "48": "assets/icon-48.png",
+    "128": "assets/icon-128.png"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "OmniTorii — Image Translator",
+    "default_icon": {
+      "16": "assets/icon-16.png",
+      "32": "assets/icon-32.png",
+      "48": "assets/icon-48.png",
+      "128": "assets/icon-128.png"
+    }
+  },
+  "options_ui": {
+    "page": "options/options.html",
+    "open_in_tab": true
+  },
+  "background": {
+    "service_worker": "background/service-worker.js",
+    "type": "module"
+  },
+  "permissions": [
+    "storage",
+    "activeTab",
+    "contextMenus",
+    "scripting"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "css": ["content/content.css"],
+      "js": [
+        "content/utils.js",
+        "content/zip-builder.js",
+        "content/bubble-cleaner.js",
+        "content/image-processor.js",
+        "content/editor-modal.js",
+        "content/crop-tool.js",
+        "content/content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "crop-translate": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "Crop and translate any region on screen"
+    },
+    "translate-all": {
+      "suggested_key": {
+        "default": "Alt+Shift+A"
+      },
+      "description": "Translate all images on the current page"
+    },
+    "toggle-overlays": {
+      "suggested_key": {
+        "default": "Alt+Shift+H"
+      },
+      "description": "Toggle translated image overlays on/off"
+    }
+  }
+}

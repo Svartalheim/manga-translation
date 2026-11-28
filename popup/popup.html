@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OmniTorii</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <div class="logo">鳥</div>
+        <div>
+          <div class="title">OmniTorii</div>
+          <div class="subtitle" id="profile-url-label">http://localhost:20128/v1</div>
+        </div>
+      </div>
+      <div class="hdr-right">
+        <button class="status-pill" id="btn-test-conn" title="Click to test OmniRoute connection">
+          <span class="dot" id="conn-dot"></span>
+          <span id="conn-label">OmniRoute</span>
+        </button>
+        <button class="icon-btn" id="btn-open-options" title="Open Full Settings">⚙</button>
+      </div>
+    </header>
+
+    <section class="card">
+      <div class="mode-switch" role="group" aria-label="Render Mode">
+        <button type="button" class="mode-btn active" id="mode-ai-redraw" data-mode="ai-redraw">✨ AI Image Redraw</button>
+        <button type="button" class="mode-btn" id="mode-overlay" data-mode="overlay">Aa Text Overlay</button>
+      </div>
+      <div class="row-inline">
+        <div class="field grow">
+          <label for="profile-select">Provider Profile</label>
+          <select id="profile-select"></select>
+        </div>
+      </div>
+      <div class="row-inline">
+        <div class="field grow">
+          <label for="model-input" id="model-input-label">Image Edit Model / Combo</label>
+          <input id="model-input" list="model-datalist" placeholder="gemini-2.5-flash-image" autocomplete="off" />
+          <datalist id="model-datalist"></datalist>
+        </div>
+        <button class="mini-action" id="btn-refresh-models" title="Fetch models from OmniRoute /v1/models">↻</button>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label for="source-lang">Source</label>
+          <select id="source-lang"></select>
+        </div>
+        <div class="field">
+          <label for="target-lang">Target</label>
+          <select id="target-lang"></select>
+        </div>
+      </div>
+      <div class="field">
+        <label for="style-select">Translation Style</label>
+        <select id="style-select"></select>
+      </div>
+    </section>
+
+    <section class="actions">
+      <button class="btn primary" id="btn-translate-all">
+        <span>Translate Page Images</span>
+        <span class="count-chip" id="page-counts">0 / 0</span>
+      </button>
+      <button class="btn accent" id="btn-crop">
+        <span>Crop &amp; Translate Area</span>
+        <kbd>Alt+Shift+S</kbd>
+      </button>
+      <div class="grid-3">
+        <button class="btn subtle" id="btn-toggle-overlays">Toggle View</button>
+        <button class="btn subtle" id="btn-download-zip">Save ZIP</button>
+        <button class="btn subtle danger" id="btn-clear-page">Clear</button>
+      </div>
+    </section>
+
+    <section class="card toggles">
+      <label class="toggle-row" id="row-guided-redraw">
+        <span>Guided AI Redraw (Vision script → Redraw)</span>
+        <input type="checkbox" id="chk-guided" />
+      </label>
+      <label class="toggle-row">
+        <span>Auto-translate on scroll</span>
+        <input type="checkbox" id="chk-auto" />
+      </label>
+      <label class="toggle-row">
+        <span>Show hover button on images</span>
+        <input type="checkbox" id="chk-hover" />
+      </label>
+      <label class="toggle-row">
+        <span>Translate SFX &amp; signs</span>
+        <input type="checkbox" id="chk-sfx" />
+      </label>
+      <label class="toggle-row" id="row-domain-auto" style="display:none;">
+        <span>Always auto on <strong id="current-domain"></strong></span>
+        <input type="checkbox" id="chk-domain-auto" />
+      </label>
+    </section>
+
+    <div class="banner" id="status-banner" hidden></div>
+
+    <footer class="footer">
+      <button class="link-btn" id="btn-footer-options">Provider, Glossary, Fonts &amp; Logs →</button>
+    </footer>
+  </div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
