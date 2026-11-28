@@ -74,6 +74,12 @@ function populateStaticDropdowns() {
     .join('');
 }
 
+function isLikelyImageEditModel(modelId) {
+  const m = String(modelId || '').toLowerCase();
+  if (!m || m === 'auto') return true;
+  return /image|banana|flux|kontext|dall-e|imagen|seedream|ideogram|recraft|gpt-image|edit|redraw/i.test(m);
+}
+
 function populateModelsDatalist(profile) {
   const dl = $('model-datalist');
   const isGemini = profile.providerType === 'gemini-aistudio' || profile.providerType === 'vertex-express';
@@ -86,8 +92,14 @@ function populateModelsDatalist(profile) {
     : isGemini
       ? ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash-lite']
       : ['auto'];
+  const orderedCached = isAiRedraw
+    ? [
+        ...cached.filter((m) => isLikelyImageEditModel(m)),
+        ...cached.filter((m) => !isLikelyImageEditModel(m))
+      ]
+    : cached;
   const activeVal = isAiRedraw ? profile.imageEditModel : profile.visionModel;
-  const list = [...new Set([activeVal, ...cached, ...suggested].filter(Boolean))];
+  const list = [...new Set([activeVal, ...orderedCached, ...suggested].filter(Boolean))];
   dl.innerHTML = list.map((m) => `<option value="${m}"></option>`).join('');
 }
 
@@ -257,7 +269,14 @@ async function init() {
     const isAiRedraw = profile.renderMode !== 'overlay';
     const val = e.target.value.trim() || (isAiRedraw ? 'gemini-2.5-flash-image' : 'auto');
     await updateActiveProfileField(isAiRedraw ? { imageEditModel: val } : { visionModel: val });
-    showBanner(`${isAiRedraw ? 'Image Edit' : 'Vision'} model set to "${val}"`, 'ok');
+    if (isAiRedraw && !isLikelyImageEditModel(val)) {
+      showBanner(
+        `"${val}" looks like a Vision/Text LLM — switch to "Aa Text Overlay" mode to use it!`,
+        'err'
+      );
+    } else {
+      showBanner(`${isAiRedraw ? 'Image Edit' : 'Vision'} model set to "${val}"`, 'ok');
+    }
   });
 
   $('chk-guided').addEventListener('change', async (e) => {

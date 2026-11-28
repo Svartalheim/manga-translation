@@ -6,8 +6,10 @@ import {
   buildTextTranslationPrompt
 } from './prompt-builder.js';
 import {
+  findMissingHighConfAnchors,
   mergeStageTwoTranslations,
-  parseRegionsResponse
+  parseRegionsResponse,
+  resolveAnchorsAndDeoverlap
 } from './response-parser.js';
 
 const GEMINI_DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
@@ -719,7 +721,7 @@ async function callChatImageEdit(profile, { prompt, imageDataUrl, fetchImpl = fe
   if (!dataUrl) {
     const snippet = (res.content || '').slice(0, 140);
     throw new Error(
-      `Model "${payload.model}" returned text instead of an edited image${snippet ? `: "${snippet}"` : ''}. Pick an image-editing model (e.g. gemini-2.5-flash-image, Nano-Banana2, gpt-image-1).`
+      `Model "${payload.model}" returned text instead of an edited image${snippet ? `: "${snippet}"` : ''}. Switch to "Aa Text Overlay" mode to use this Vision LLM, or pick an image-editing model (e.g. gemini-2.5-flash-image, Nano-Banana2, gpt-image-1).`
     );
   }
   return {
@@ -811,6 +813,8 @@ export async function translateImageSlice({
   profile,
   settings,
   imageDataUrl,
+  annotatedDataUrl = null,
+  anchors = [],
   imageWidth,
   imageHeight,
   sliceIndex = 0,
@@ -821,12 +825,19 @@ export async function translateImageSlice({
   const started = Date.now();
   const useTwoStage = Boolean(profile.useTwoStage && profile.translationModel?.trim());
   const useGemini = isGeminiProvider(profile);
+  const visionImageUrl = annotatedDataUrl || imageDataUrl;
+  // Deterministic low temperature for consistent first-try bubble detection & translation
+  const visionTemp =
+    profile.temperature != null && Number(profile.temperature) > 0.25
+      ? Number(profile.temperature)
+      : 0;
 
   if (!useTwoStage) {
     const { systemPrompt, userPrompt } = buildSinglePassPrompt(settings, {
       sliceIndex,
       sliceTotal,
-      contextHistory
+      contextHistory,
+      anchors
     });
 
     let result;
@@ -836,17 +847,17 @@ export async function translateImageSlice({
         systemInstruction: systemPrompt,
         parts: [
           { text: userPrompt },
-          { inlineData: dataUrlToInlineData(imageDataUrl) }
+          { inlineData: dataUrlToInlineData(visionImageUrl) }
         ],
         jsonMode: true,
-        temperature: profile.temperature ?? 0.2,
+        temperature: visionTemp,
         maxTokens: profile.maxTokens || 4096,
         fetchImpl
       });
     } else {
       const payload = {
         model: profile.visionModel || 'auto',
-        temperature: profile.temperature ?? 0.2,
+        temperature: visionTemp,
         max_tokens: profile.maxTokens || 4096,
         messages: [
           { role: 'system', content: systemPrompt },
@@ -857,7 +868,7 @@ export async function translateImageSlice({
               {
                 type: 'image_url',
                 image_url: {
-                  url: imageDataUrl,
+                  url: visionImageUrl,
                   detail: 'high'
                 }
               }
@@ -873,11 +884,89 @@ export async function translateImageSlice({
       result = await callChatCompletions(profile, payload, { fetchImpl });
     }
 
-    const regions = parseRegionsResponse(result.content, {
+    const parsedRegions = parseRegionsResponse(result.content, {
       imageWidth,
       imageHeight,
-      requireTranslation: true
+      requireTranslation: true,
+      anchors
     });
+    let regions = resolveAnchorsAndDeoverlap(parsedRegions, {
+      anchors,
+      translateSfx: settings.translateSfx !== false
+    });
+
+    // Automatic missed-bubble recovery: if 1..3 high-confidence pre-detected bubbles were skipped
+    // (or lost to a malformed JSON line), run ONE fast targeted check for ONLY those badge IDs!
+    const missingAnchors = findMissingHighConfAnchors(regions, anchors);
+    if (missingAnchors.length >= 1 && missingAnchors.length <= 3) {
+      try {
+        const targetLang = settings.targetLang || 'English';
+        const missingList = missingAnchors
+          .map((a) => `Badge [${a.id}] (bbox ${JSON.stringify(a.bbox)})`)
+          .join(', ');
+        const recoverSystem = [
+          'You are OmniTorii, a manga translator completing a missed-bubble check.',
+          `Target language: ${targetLang}.`,
+          'Look ONLY at the specified red-numbered bubble badge(s) on the image.',
+          'For each listed badge that contains readable foreign text, return its translation with its exact "anchorId" and "bbox".',
+          'If a listed badge is NOT a speech/narration bubble (e.g. a window or empty artwork), omit it.',
+          'Output ONLY valid JSON: {"regions": [{"anchorId": 5, "bbox": [ymin, xmin, ymax, xmax], "original": "...", "translation": "...", "type": "speech", "alignment": "center", "textColor": "#111111", "bgColor": "#ffffff", "bold": false, "rotation": 0}]}'
+        ].join('\n');
+        const recoverUser = `Translate ONLY the text inside: ${missingList}. Return strict JSON.`;
+
+        let recRes;
+        if (useGemini) {
+          recRes = await callGeminiGenerateContent(profile, {
+            model: profile.visionModel || 'gemini-2.5-flash',
+            systemInstruction: recoverSystem,
+            parts: [
+              { text: recoverUser },
+              { inlineData: dataUrlToInlineData(visionImageUrl) }
+            ],
+            jsonMode: true,
+            temperature: 0,
+            maxTokens: 1024,
+            fetchImpl
+          });
+        } else {
+          const recPayload = {
+            model: profile.visionModel || 'auto',
+            temperature: 0,
+            max_tokens: 1024,
+            messages: [
+              { role: 'system', content: recoverSystem },
+              {
+                role: 'user',
+                content: [
+                  { type: 'text', text: recoverUser },
+                  { type: 'image_url', image_url: { url: visionImageUrl, detail: 'high' } }
+                ]
+              }
+            ]
+          };
+          if (profile.useJsonResponseFormat) {
+            recPayload.response_format = { type: 'json_object' };
+          }
+          recRes = await callChatCompletions(profile, recPayload, { retries: 0, fetchImpl });
+        }
+
+        const recovered = parseRegionsResponse(recRes.content, {
+          imageWidth,
+          imageHeight,
+          requireTranslation: true,
+          anchors: missingAnchors
+        }).filter((r) => r.anchorId != null);
+
+        if (recovered.length > 0) {
+          regions = resolveAnchorsAndDeoverlap([...regions, ...recovered], {
+            anchors,
+            translateSfx: settings.translateSfx !== false
+          });
+        }
+      } catch {
+        // Non-fatal: keep all regions already translated in Pass 1
+      }
+    }
 
     return {
       regions,
@@ -891,7 +980,8 @@ export async function translateImageSlice({
   // Two-Stage Mode: Stage 1 Vision OCR -> Stage 2 Dedicated Translation Model
   const { systemPrompt: ocrSystem, userPrompt: ocrUser } = buildOcrOnlyPrompt(settings, {
     sliceIndex,
-    sliceTotal
+    sliceTotal,
+    anchors
   });
 
   let ocrResult;
@@ -901,17 +991,17 @@ export async function translateImageSlice({
       systemInstruction: ocrSystem,
       parts: [
         { text: ocrUser },
-        { inlineData: dataUrlToInlineData(imageDataUrl) }
+        { inlineData: dataUrlToInlineData(visionImageUrl) }
       ],
       jsonMode: true,
-      temperature: 0.1,
+      temperature: 0,
       maxTokens: profile.maxTokens || 4096,
       fetchImpl
     });
   } else {
     const ocrPayload = {
       model: profile.visionModel || 'auto',
-      temperature: 0.1,
+      temperature: 0,
       max_tokens: profile.maxTokens || 4096,
       messages: [
         { role: 'system', content: ocrSystem },
@@ -922,7 +1012,7 @@ export async function translateImageSlice({
             {
               type: 'image_url',
               image_url: {
-                url: imageDataUrl,
+                url: visionImageUrl,
                 detail: 'high'
               }
             }
@@ -936,10 +1026,15 @@ export async function translateImageSlice({
     ocrResult = await callChatCompletions(profile, ocrPayload, { fetchImpl });
   }
 
-  const ocrRegions = parseRegionsResponse(ocrResult.content, {
+  const rawOcrRegions = parseRegionsResponse(ocrResult.content, {
     imageWidth,
     imageHeight,
-    requireTranslation: false
+    requireTranslation: false,
+    anchors
+  });
+  const ocrRegions = resolveAnchorsAndDeoverlap(rawOcrRegions, {
+    anchors,
+    translateSfx: settings.translateSfx !== false
   });
 
   if (ocrRegions.length === 0) {

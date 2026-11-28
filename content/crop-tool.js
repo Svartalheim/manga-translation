@@ -412,6 +412,9 @@
           redrawnImg = await OT.stitchRedrawnSlices(cropSourceInfo, res.redrawnSlices);
         }
 
+        if (OT.ensureBundledFontsLoaded) {
+          await OT.ensureBundledFontsLoaded();
+        }
         showCropResultCard({
           cropSourceInfo,
           redrawnImg,

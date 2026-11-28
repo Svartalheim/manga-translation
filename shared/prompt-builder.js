@@ -18,6 +18,21 @@ function formatContextMemory(contextHistory = []) {
   return `\nRECENT PAGE CONTEXT (for consistent character names, pronouns, and terminology — do NOT re-output old lines):\n${recent.join('\n')}`;
 }
 
+function formatAnchorsBlock(anchors = []) {
+  if (!Array.isArray(anchors) || anchors.length === 0) return '';
+  const list = anchors.map((a) => `  - Badge [${a.id}]: bbox ${JSON.stringify(a.bbox)}`).join('\n');
+  return [
+    '',
+    'DETECTED BUBBLE ANCHORS (RED NUMBERED BADGES [1], [2], ... DRAWN ON THE IMAGE):',
+    'We pre-detected speech bubbles and narration boxes and drew red numbered badges on their corners:',
+    list,
+    '- For EVERY numbered badge that encloses readable speech/narration/caption text, you MUST include a JSON entry with `"anchorId": <badge number>` and its `"bbox"` (you may copy the badge bbox above — we lock anchored bubbles to their exact pixel geometry!).',
+    '- NEVER skip a numbered bubble that has Japanese/foreign dialogue inside it, and NEVER merge two different numbered bubbles (e.g. [2] and [3]) into a single entry even if they continue the same sentence!',
+    '- If a numbered badge landed on a non-text area (e.g. a window, shirt, or unreadable background prop), simply omit that badge number.',
+    '- For readable text OUTSIDE all numbered red boxes (e.g. bubbleless remarks or dark bubbles), include it normally with its own `"bbox"` and omit `"anchorId"`.'
+  ].join('\n');
+}
+
 /**
  * Builds system + user prompt for Single-Pass Vision (Detect + OCR + Translate).
  */
@@ -29,8 +44,8 @@ export function buildSinglePassPrompt(settings, options = {}) {
       : 'Auto-detect the source language of any foreign text in the image.';
 
   const sfxRule = settings.translateSfx
-    ? 'Include prominent sound effects (SFX), signs, and handwritten notes, marking their "type" as "sfx" or "sign".'
-    : 'Ignore decorative sound effects (SFX) drawn into artwork; focus on speech bubbles, narration boxes, signs, and captions.';
+    ? 'Include readable sound effects (SFX), signs, handwritten side remarks, and bubbleless text, marking large sound effects and floating stylized laughs (e.g. ふははっ, ゴゴゴ) as "sfx" and signs as "sign".'
+    : 'Ignore decorative sound effects (SFX) drawn as stylized artwork OR floating stylized laugh/onomatopoeia outside bubbles (e.g., ゴゴゴ, ドン, キリッ, ふははっ — NEVER mislabel floating SFX laughs as "speech"). Focus on speech bubbles, narration boxes, signs, captions, and clearly readable bubbleless spoken dialogue.';
 
   const honorificsRule = settings.keepHonorifics
     ? 'Preserve Japanese/Korean honorifics when present (e.g., -san, -kun, -chan, -sama, -senpai, oppa, hyung, sunbae).'
@@ -44,6 +59,7 @@ export function buildSinglePassPrompt(settings, options = {}) {
   const contextBlock = settings.useContextMemory
     ? formatContextMemory(options.contextHistory)
     : '';
+  const anchorsBlock = formatAnchorsBlock(options.anchors);
 
   const systemPrompt = [
     'You are OmniTorii, an expert manga, comic, webtoon, and image text detector and translator.',
@@ -55,22 +71,27 @@ export function buildSinglePassPrompt(settings, options = {}) {
     honorificsRule,
     glossaryBlock,
     contextBlock,
+    anchorsBlock,
     customBlock,
     '',
-    'BOUNDING BOX COORDINATE RULES (CRITICAL):',
+    'BOUNDING BOX & COMPLETENESS RULES (CRITICAL):',
+    '- Scan the ENTIRE image systematically (top-to-bottom, right-to-left, including every left-edge bubble and stacked narration box) so ZERO bubbles or text boxes are missed.',
     '- Return a JSON object with a single key "regions": an array of detected text regions.',
+    '- STRICT 1-BUBBLE = 1-REGION RULE (NEVER MERGE SEPARATE BUBBLES): Even if a single sentence continues across 2 or 3 separate speech bubbles, you MUST return ONE separate JSON region for EACH physical bubble, containing ONLY the translated fragment that belongs inside that specific bubble! NEVER dump two bubbles\' text into one bubble and leave the other bubble empty.',
+    '- CONJOINED DOUBLE BUBBLES & STEPPED MULTI-BOX NARRATION FRAMES: When two speech-bubble lobes are pinched/joined together (figure-8 double bubble) OR multiple rectangular narration/caption boxes are staggered/overlapping in steps (e.g., 2 or 3 connected character-intro boxes), you MUST return ONE separate region per lobe / per rectangular sub-box — each with its own tight bbox inside that specific lobe/sub-box and ONLY the text printed inside that lobe/sub-box! Keep all vertical columns within the SAME single lobe/box grouped together.',
     '- Each region MUST have:',
     '  - "bbox": [ymin, xmin, ymax, xmax] as integers normalized to 0..1000 where (0,0) is top-left and (1000,1000) is bottom-right.',
     '  - CRITICAL FOR VERTICAL MANGA/CJK TEXT: Vertical Japanese/Chinese dialogue runs top-to-bottom across multiple columns (right-to-left) and often has small furigana beside kanji. Make EVERY bbox cover 100% of ALL columns from the very top character to the very bottom kana/punctuation and furigana — NEVER leave trailing characters like した or bottom kana outside the bbox!',
-    '  - For speech bubbles and narration boxes, size the bbox to cover the full interior text span of the bubble (staying just inside the bubble border).',
-    '  - CONJOINED DOUBLE BUBBLES & OVERLAPPING NARRATION BOXES: When two speech-bubble lobes are joined together (figure-8 double bubble) or multiple narration/caption boxes overlap in steps, return ONE separate region per lobe/sub-box (each with its own tight bbox inside that lobe/box), while still keeping all vertical columns of the SAME lobe grouped into one region.',
+    '  - For speech bubbles and narration boxes, size the bbox to cover the full interior text span of that single bubble/sub-box (staying just inside its border).',
+    '  - BUBBLELESS TEXT, MARGIN HEADERS & TINY PROPS: For floating text outside bubbles, make the bbox tightly hug the text strokes and set "bgColor": "complex". For horizontal promotional headers across the top/bottom page margin, the bbox MUST be wide and short (matching the horizontal line across the page — NEVER a skinny vertical box!). For vertical margin taglines running down the left/right margin outside panels, cover the ENTIRE vertical tagline from top character to bottom punctuation (even if its color changes midway, e.g. pink to black) as ONE region. Completely IGNORE microscopic unreadable prop filler text (e.g. tiny fake lines on a worksheet/book/newspaper).',
     '  - "original": the exact transcribed source text.',
-    '  - "translation": the natural translated text in the target language. If the text is already purely in the target language or just meaningless punctuation/logos, omit that region.',
+    '  - "translation": the natural, punchy translated text in the target language (concise enough to fit cleanly in the bubble). If the text is already purely in the target language or just meaningless punctuation/logos, omit that region.',
     '  - "type": one of "speech", "narration", "thought", "sfx", "sign", "ui".',
     '  - "alignment": "center", "left", or "right".',
-    '  - "textColor": suggested hex color for the translated text (e.g. "#111111" on light bubbles, "#ffffff" on dark bubbles).',
-    '  - "bgColor": hex color of the background immediately behind the text (e.g. "#ffffff", "#000000"), or "complex" if over detailed artwork.',
+    '  - "textColor": suggested hex color for the translated text (e.g. "#111111" on light bubbles, "#ffffff" on dark bubbles/backgrounds).',
+    '  - "bgColor": hex color of the background immediately behind the text (e.g. "#ffffff", "#000000"), or "complex" if over detailed artwork or bubbleless.',
     '  - "bold": boolean (true for shouting, titles, SFX, or emphasized speech).',
+    '  - "rotation": integer degrees (-60 to 60); use 0 for normal bubbles/boxes, and non-zero ONLY for visibly slanted/tilted floating text or signs.',
     '- If there is NO translatable text in the image, return {"regions": []}.',
     '- Output ONLY valid JSON. Do not include any commentary outside the JSON object.'
   ]
@@ -82,7 +103,10 @@ export function buildSinglePassPrompt(settings, options = {}) {
       ? ` (Vertical slice ${options.sliceIndex + 1} of ${options.sliceTotal} from a tall webtoon/comic strip; detect all readable text within this slice.)`
       : '';
 
-  const userPrompt = `Detect all text regions in this image and translate them to ${settings.targetLang || 'English'}.${sliceHint} Return strict JSON: {"regions": [{"bbox": [ymin, xmin, ymax, xmax], "original": "...", "translation": "...", "type": "speech", "alignment": "center", "textColor": "#111111", "bgColor": "#ffffff", "bold": false}]}`;
+  const hasAnchors = Array.isArray(options.anchors) && options.anchors.length > 0;
+  const userPrompt = hasAnchors
+    ? `Translate EVERY numbered red-boxed bubble [1..${options.anchors.length}] that contains readable text (plus any readable text outside them) into ${settings.targetLang || 'English'}.${sliceHint} Return strict JSON: {"regions": [{"anchorId": 1, "bbox": [ymin, xmin, ymax, xmax], "original": "...", "translation": "...", "type": "speech", "alignment": "center", "textColor": "#111111", "bgColor": "#ffffff", "bold": false, "rotation": 0}]}`
+    : `Detect all text regions in this image and translate them to ${settings.targetLang || 'English'}.${sliceHint} Return strict JSON: {"regions": [{"bbox": [ymin, xmin, ymax, xmax], "original": "...", "translation": "...", "type": "speech", "alignment": "center", "textColor": "#111111", "bgColor": "#ffffff", "bold": false, "rotation": 0}]}`;
 
   return { systemPrompt, userPrompt };
 }
@@ -100,15 +124,20 @@ export function buildOcrOnlyPrompt(settings, options = {}) {
     ? 'Include sound effects (SFX), signs, and handwritten notes.'
     : 'Skip decorative background SFX; focus on dialogue bubbles, narration boxes, signs, and captions.';
 
+  const anchorsBlock = formatAnchorsBlock(options.anchors);
+
   const systemPrompt = [
     'You are an accurate OCR and comic/image layout detector.',
     sourceDesc,
     sfxRule,
-    'Group all text belonging to the same speech bubble or box into a single region.',
-    'Return ONLY valid JSON: {"regions": [{"id": 1, "bbox": [ymin, xmin, ymax, xmax], "original": "...", "type": "speech"|"narration"|"thought"|"sfx"|"sign"|"ui", "alignment": "center"|"left"|"right", "textColor": "#111111", "bgColor": "#ffffff", "bold": false}]}',
+    anchorsBlock,
+    'Group all text belonging to the same speech bubble or box into a single region. Never merge two separate bubbles.',
+    'Return ONLY valid JSON: {"regions": [{"id": 1, "anchorId": 1, "bbox": [ymin, xmin, ymax, xmax], "original": "...", "type": "speech"|"narration"|"thought"|"sfx"|"sign"|"ui", "alignment": "center"|"left"|"right", "textColor": "#111111", "bgColor": "#ffffff", "bold": false}]}',
     'Coordinates MUST be integers in 0..1000 scale [ymin, xmin, ymax, xmax].',
     'If no text is found, return {"regions": []}.'
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const sliceHint =
     options.sliceTotal && options.sliceTotal > 1

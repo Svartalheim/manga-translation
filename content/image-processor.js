@@ -2,6 +2,69 @@
   if (globalThis.__OMNITORII__?.processorReady) return;
   const OT = (globalThis.__OMNITORII__ = globalThis.__OMNITORII__ || {});
 
+  let bundledFontsPromise = null;
+
+  /**
+   * Loads bundled SIL OFL manga comic WOFF2 fonts via ArrayBuffer -> FontFace so they
+   * render identically on every webpage — even on sites with strict font-src CSP!
+   */
+  OT.ensureBundledFontsLoaded = function ensureBundledFontsLoaded() {
+    if (bundledFontsPromise) return bundledFontsPromise;
+    if (
+      typeof FontFace === 'undefined' ||
+      typeof document === 'undefined' ||
+      !document.fonts ||
+      typeof chrome === 'undefined' ||
+      !chrome.runtime?.getURL
+    ) {
+      bundledFontsPromise = Promise.resolve(false);
+      return bundledFontsPromise;
+    }
+
+    const defs = [
+      { family: 'OmniTorii Manga', file: 'assets/fonts/comic-neue-400.woff2', weight: '400', style: 'normal' },
+      { family: 'OmniTorii Manga', file: 'assets/fonts/comic-neue-700.woff2', weight: '600 700', style: 'normal' },
+      { family: 'OmniTorii Manga', file: 'assets/fonts/comic-neue-700-italic.woff2', weight: '600 700', style: 'italic' },
+      { family: 'OmniTorii Shout', file: 'assets/fonts/bangers-400.woff2', weight: '400 700', style: 'normal' }
+    ];
+
+    bundledFontsPromise = Promise.all(
+      defs.map(async (def) => {
+        const url = chrome.runtime.getURL(def.file);
+        try {
+          const resp = await fetch(url);
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const buf = await resp.arrayBuffer();
+          const face = new FontFace(def.family, buf, { weight: def.weight, style: def.style });
+          const loaded = await face.load();
+          document.fonts.add(loaded);
+          return true;
+        } catch {
+          try {
+            const face = new FontFace(def.family, `url("${url}") format("woff2")`, {
+              weight: def.weight,
+              style: def.style
+            });
+            const loaded = await face.load();
+            document.fonts.add(loaded);
+            return true;
+          } catch {
+            return false;
+          }
+        }
+      })
+    )
+      .then((results) => results.some(Boolean))
+      .catch(() => false);
+
+    return bundledFontsPromise;
+  };
+
+  // Start preloading immediately in browser contexts so fonts are ready before the first API reply
+  if (typeof document !== 'undefined') {
+    OT.ensureBundledFontsLoaded();
+  }
+
   /**
    * Computes vertical slices for tall webtoon/manhwa images so vision models read text sharply.
    * Pure function — safe for unit testing.
@@ -162,14 +225,67 @@
       const canvas = document.createElement('canvas');
       canvas.width = outW;
       canvas.height = outH;
-      const ctx = canvas.getContext('2d');
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, outW, outH);
       ctx.drawImage(image, 0, def.y, fullWidth, def.sliceHeight, 0, 0, outW, outH);
 
       const dataUrl = canvas.toDataURL('image/jpeg', quality);
+
+      // Deterministic Set-of-Mark (SoM) bubble pre-detection for Vision Overlay mode:
+      // Draws subtle numbered corner badges [1], [2], ... on a separate annotated copy so even fast
+      // lightweight Vision LLMs never skip a bubble or hallucinate drifted coordinates!
+      let anchors = [];
+      let annotatedDataUrl = null;
+      if (OT.detectPageBubbles && outW >= 120 && outH >= 120) {
+        try {
+          const imgData = ctx.getImageData(0, 0, outW, outH);
+          const detected = OT.detectPageBubbles(imgData.data, outW, outH);
+          if (detected.length > 0) {
+            anchors = detected.map((d) => ({ id: d.id, bbox: d.bbox, highConf: Boolean(d.highConf) }));
+            const badgeSize = Math.max(18, Math.min(28, Math.round(Math.min(outW, outH) * 0.028)));
+            ctx.save();
+            ctx.font = `700 ${Math.round(badgeSize * 0.68)}px sans-serif`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+
+            for (const b of detected) {
+              const { x, y, w, h } = b.px;
+              // Crisp thin outline around the detected bubble
+              ctx.strokeStyle = 'rgba(220, 38, 38, 0.72)';
+              ctx.lineWidth = Math.max(1.5, Math.round(badgeSize * 0.09));
+              ctx.strokeRect(x, y, w, h);
+
+              // Numbered badge pinned to the outer top-left border corner (keeps center text 100% unobstructed)
+              const label = String(b.id);
+              const bw = Math.max(badgeSize, Math.ceil(ctx.measureText(label).width + badgeSize * 0.55));
+              const bh = badgeSize;
+              const bx = OT.clamp(x - Math.round(bw * 0.25), 2, Math.max(2, outW - bw - 2));
+              const by = OT.clamp(y - Math.round(bh * 0.35), 2, Math.max(2, outH - bh - 2));
+
+              ctx.fillStyle = '#dc2626';
+              drawRoundedRectPath(ctx, bx, by, bw, bh, 5);
+              ctx.fill();
+              ctx.strokeStyle = '#ffffff';
+              ctx.lineWidth = 1.5;
+              ctx.stroke();
+
+              ctx.fillStyle = '#ffffff';
+              ctx.fillText(label, bx + bw / 2, by + bh / 2 + 0.5);
+            }
+            ctx.restore();
+            annotatedDataUrl = canvas.toDataURL('image/jpeg', quality);
+          }
+        } catch {
+          anchors = [];
+          annotatedDataUrl = null;
+        }
+      }
+
       return {
         dataUrl,
+        annotatedDataUrl,
+        anchors,
         width: outW,
         height: outH,
         y: def.y,
@@ -216,6 +332,41 @@
     ctx.arcTo(x, y + h, x, y, r);
     ctx.arcTo(x, y, x + w, y, r);
     ctx.closePath();
+  }
+
+  /**
+   * Tokenizes words so long hyphenated words ("FEMALE-DOMINANT") can break cleanly after a hyphen
+   * instead of shrinking an entire narrow manga box down to microscopic 8px text.
+   */
+  function splitWrapTokens(text) {
+    const raw = String(text || '').trim().split(/\s+/).filter(Boolean);
+    const out = [];
+    for (const w of raw) {
+      if (w.length >= 9 && /[A-Za-z0-9]-[A-Za-z0-9]/.test(w)) {
+        const parts = w.split(/(?<=-)/).filter(Boolean);
+        if (parts.length > 1) {
+          out.push(...parts);
+          continue;
+        }
+      }
+      out.push(w);
+    }
+    return out;
+  }
+
+  function joinWrapTokens(tokens) {
+    let s = '';
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (i === 0) {
+        s = tok;
+      } else if (tokens[i - 1].endsWith('-') && /^[A-Za-z0-9"'\u201C]/.test(tok)) {
+        s += tok;
+      } else {
+        s += ' ' + tok;
+      }
+    }
+    return s;
   }
 
   /**
@@ -411,6 +562,244 @@
   }
 
   /**
+   * Queries the safe horizontal span inside a scaled bubble contour over vertical band [yTop, yBot].
+   * Conservatively intersects ALL rows overlapping [yTop, yBot] PLUS their immediate bracketing rows
+   * so sharp 90-degree corners/steps on ornate narration boxes can NEVER clip text edges!
+   */
+  function queryContourBand(scaledContour, yTop, yBot, sidePad) {
+    const rows = scaledContour.rows;
+    if (!rows || rows.length === 0) return null;
+
+    const avgStep =
+      rows.length > 1 ? Math.max(1, (rows[rows.length - 1].y - rows[0].y) / (rows.length - 1)) : 4;
+    const expandY = avgStep * 0.6;
+
+    let safeLeft = -Infinity;
+    let safeRight = Infinity;
+    let hits = 0;
+
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (r.y >= yTop - expandY && r.y <= yBot + expandY) {
+        if (r.left > safeLeft) safeLeft = r.left;
+        if (r.right < safeRight) safeRight = r.right;
+        hits++;
+      }
+    }
+
+    // If the line band falls strictly between two sampled contour rows, take conservative intersection
+    if (hits === 0) {
+      const midY = (yTop + yBot) * 0.5;
+      let prev = rows[0];
+      let next = rows[rows.length - 1];
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i].y <= midY) prev = rows[i];
+        if (rows[i].y >= midY) {
+          next = rows[i];
+          break;
+        }
+      }
+      safeLeft = Math.max(prev.left, next.left);
+      safeRight = Math.min(prev.right, next.right);
+    }
+
+    const left = safeLeft + sidePad;
+    const right = safeRight - sidePad;
+    const width = right - left;
+    if (width < 12) return null;
+    return { left, right, width, cx: (left + right) * 0.5 };
+  }
+
+  /**
+   * Contour-aware DP word wrapper: packs `words` into exactly `rowCaps.length` lines where
+   * line `k` has maximum visual width `rowCaps[k]` (narrow at oval tips, wide in the belly).
+   * Minimizes squared slack ratio so text naturally forms a balanced manga oval/diamond shape!
+   */
+  function wrapWordsToRowWidths(ctx, words, rowCaps) {
+    const n = words.length;
+    const L = rowCaps.length;
+    if (n === 0 || L === 0 || L > n) return null;
+
+    const spaceW = ctx.measureText(' ').width;
+    const wordW = words.map((w) => ctx.measureText(w).width);
+    const maxCap = Math.max(...rowCaps);
+    for (let i = 0; i < n; i++) {
+      if (wordW[i] > maxCap) return null;
+    }
+
+    // dp[k][i] = min cost to place words[i..n-1] onto rows k..L-1
+    const INF = 1e18;
+    const dp = Array.from({ length: L + 1 }, () => new Float64Array(n + 1).fill(INF));
+    const nextIdx = Array.from({ length: L }, () => new Int32Array(n + 1).fill(-1));
+    dp[L][n] = 0;
+
+    for (let k = L - 1; k >= 0; k--) {
+      const cap = rowCaps[k];
+      const maxRemainingWords = n - (L - 1 - k);
+      for (let i = k; i <= maxRemainingWords; i++) {
+        let w = 0;
+        for (let j = i; j < maxRemainingWords; j++) {
+          const glueW = j === i ? 0 : words[j - 1].endsWith('-') && /^[A-Za-z0-9"'\u201C]/.test(words[j]) ? 0 : spaceW;
+          w = j === i ? wordW[j] : w + glueW + wordW[j];
+          if (w > cap) break;
+          const tailCost = dp[k + 1][j + 1];
+          if (tailCost >= INF * 0.5) continue;
+          // Target ~84% of each row's contour width (slightly less at top/bottom tips for natural diamond shape)
+          const isEdgeRow = L >= 3 && (k === 0 || k === L - 1);
+          const idealFill = isEdgeRow ? 0.78 : 0.88;
+          const ratio = w / Math.max(1, cap);
+          const diff = ratio - idealFill;
+          // Mild penalty against tiny orphan words on interior lines
+          const orphanPen = j === i && L >= 3 && ratio < 0.35 ? 0.25 : 0;
+          const cost = diff * diff + orphanPen + tailCost;
+          if (cost < dp[k][i]) {
+            dp[k][i] = cost;
+            nextIdx[k][i] = j + 1;
+          }
+        }
+      }
+    }
+
+    if (dp[0][0] >= INF * 0.5) return null;
+
+    const lines = [];
+    let idx = 0;
+    for (let k = 0; k < L; k++) {
+      const end = nextIdx[k][idx];
+      if (end <= idx) return null;
+      lines.push(joinWrapTokens(words.slice(idx, end)));
+      idx = end;
+    }
+    return { lines, cost: dp[0][0] / L };
+  }
+
+  /**
+   * Fits translated manga text into a bubble's true contour (hugging oval/teardrop curves
+   * instead of shrinking into an inscribed rectangle). Returns null if text cannot fit cleanly.
+   */
+  OT.fitTextToBubbleContour = function fitTextToBubbleContour(
+    ctx,
+    text,
+    scaledContour,
+    fontFamily,
+    fontStyleWeight,
+    minPx,
+    maxPx,
+    fixedSize,
+    padPx = 4,
+    condenseX = 0.92
+  ) {
+    if (!scaledContour?.rows || scaledContour.rows.length < 4) return null;
+    const trimmed = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!trimmed) return null;
+    const words = splitWrapTokens(trimmed);
+    // Contour DP works best on word-segmented languages; fall back to box fitter for unspaced CJK blocks
+    if (words.length === 1 && trimmed.length > 14 && !/[A-Za-z0-9]/.test(trimmed)) {
+      return null;
+    }
+
+    const lineHeightRatio = 1.15;
+    const availTop = scaledContour.minY + padPx;
+    const availBot = scaledContour.maxY - padPx;
+    const availH = availBot - availTop;
+    if (availH < minPx * 1.1) return null;
+
+    const trySize = (fontSize) => {
+      ctx.font = `${fontStyleWeight} ${fontSize}px ${fontFamily}`;
+      const lineHeight = fontSize * lineHeightRatio;
+      const maxLines = Math.min(words.length, Math.floor(availH / lineHeight));
+      if (maxLines < 1) return null;
+
+      let best = null;
+      for (let L = 1; L <= maxLines; L++) {
+        const blockH = L * lineHeight;
+        // Center vertically around the bubble's visual centroid, clamped cleanly within [availTop, availBot]
+        let startTop = scaledContour.centroidY - blockH * 0.5;
+        startTop = Math.max(availTop, Math.min(availBot - blockH, startTop));
+
+        const rowCaps = [];
+        const lineY = [];
+        const bands = [];
+        let valid = true;
+
+        for (let k = 0; k < L; k++) {
+          const bandTop = startTop + k * lineHeight + lineHeight * 0.08;
+          const bandBot = startTop + (k + 1) * lineHeight - lineHeight * 0.08;
+          const band = queryContourBand(scaledContour, bandTop, bandBot, padPx);
+          if (!band) {
+            valid = false;
+            break;
+          }
+          rowCaps.push(band.width / Math.max(0.5, condenseX));
+          lineY.push(startTop + (k + 0.5) * lineHeight);
+          bands.push(band);
+        }
+        if (!valid) continue;
+
+        const wrapped = wrapWordsToRowWidths(ctx, words, rowCaps);
+        if (!wrapped) continue;
+
+        // Strictly clamp every line's center inside [band.left + halfW, band.right - halfW]
+        // so text NEVER crosses a bubble border (even in L-shaped or stepped narration frames!)
+        const lineCx = wrapped.lines.map((line, k) => {
+          const band = bands[k];
+          const halfW = (ctx.measureText(line).width * condenseX) * 0.5;
+          const minCx = band.left + halfW;
+          const maxCx = band.right - halfW;
+          if (minCx >= maxCx) return band.cx;
+          const desired = band.cx * 0.7 + scaledContour.centroidX * 0.3;
+          return Math.max(minCx, Math.min(maxCx, desired));
+        });
+
+        // Slight preference for balanced vertical fill (avoiding ultra-tall cramped stacks when fewer lines fit)
+        const fillRatio = blockH / Math.max(1, availH);
+        const verticalCost = Math.pow(fillRatio - 0.62, 2) * 0.35;
+        const totalScore = wrapped.cost + verticalCost;
+
+        if (!best || totalScore < best.score) {
+          best = {
+            fontSize,
+            lineHeight,
+            lines: wrapped.lines,
+            lineY,
+            lineCx,
+            score: totalScore
+          };
+        }
+      }
+      return best;
+    };
+
+    if (fixedSize && fixedSize > 0) {
+      return trySize(fixedSize);
+    }
+
+    let low = minPx;
+    let high = maxPx;
+    let bestClean = null;
+
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      const attempt = trySize(mid);
+      if (attempt) {
+        bestClean = attempt;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+
+    if (bestClean) return bestClean;
+
+    for (let px = minPx - 1; px >= 8; px--) {
+      const attempt = trySize(px);
+      if (attempt) return attempt;
+    }
+
+    return null;
+  };
+
+  /**
    * Stitches one or more AI-redrawn slices back onto the full original image dimensions,
    * using smooth vertical alpha-feathered crossfading across overlapping tall webtoon slices.
    * Returns an HTMLImageElement ready for instant overlay rendering, editing, and PNG/ZIP export.
@@ -534,8 +923,8 @@
     const invScaleY = sampleH > 0 ? outH / sampleH : 1;
 
     const baseFontFamily = settings.customFontName?.trim()
-      ? `"${settings.customFontName.trim()}", ${settings.fontFamily || 'sans-serif'}`
-      : settings.fontFamily || '"Wild Words", "CC Wild Words", "Anime Ace 2.0 BB", "Anime Ace", "Comic Neue", "Trebuchet MS", sans-serif';
+      ? `"${settings.customFontName.trim()}", ${settings.fontFamily || '"OmniTorii Manga", sans-serif'}`
+      : settings.fontFamily || '"Wild Words", "CC Wild Words", "Anime Ace 2.0 BB", "Anime Ace", "OmniTorii Manga", "Comic Neue", "Trebuchet MS", sans-serif';
 
     const resScale = Math.max(0.65, Math.min(2.4, outW / 750));
     const fontScale = Number(settings.fontScale) || 1.0;
@@ -640,9 +1029,10 @@
       let tw = usedClosedBubble && lay?.textRect ? lay.textRect.w * invScaleX : w;
       let th = usedClosedBubble && lay?.textRect ? lay.textRect.h * invScaleY : h;
 
-      // Narrow vertical non-bubble SFX/open-art boxes widen horizontally so Latin text stays readable
-      if (!usedClosedBubble && tw < th * 0.65 && /[A-Za-z0-9]/.test(region.translation)) {
-        const desiredW = OT.clamp(Math.max(tw * 2.4, th * 0.85), tw, outW * 0.36);
+      // Only widen narrow vertical floating SFX over open artwork — NEVER expand speech/narration
+      // boxes outside their borders!
+      if (!usedClosedBubble && region.type === 'sfx' && tw < th * 0.65 && /[A-Za-z0-9]/.test(region.translation)) {
+        const desiredW = OT.clamp(Math.max(tw * 2.2, th * 0.8), tw, outW * 0.32);
         const cx = tx + tw / 2;
         tx = OT.clamp(cx - desiredW / 2, 6, Math.max(6, outW - desiredW - 6));
         tw = desiredW;
@@ -669,7 +1059,7 @@
 
       const finalTextRgb = OT.parseHexRgb(textColor) || { r: 17, g: 17, b: 17 };
       const finalTextLum = OT.getLuminance(finalTextRgb.r, finalTextRgb.g, finalTextRgb.b);
-      const strokeColor = finalTextLum > 0.5 ? 'rgba(15, 23, 42, 0.94)' : 'rgba(255, 255, 255, 0.96)';
+      const strokeColor = finalTextLum > 0.5 ? '#0b0f19' : '#ffffff';
 
       const requestedMode = region.maskStyle || settings.cleanMode || 'auto';
       const strokePref = settings.strokeText || 'auto';
@@ -677,7 +1067,11 @@
         strokePref === 'always' ||
         (strokePref === 'auto' &&
           !usedClosedBubble &&
-          (usedStrokeInpaint || requestedMode === 'none' || region.type === 'sfx' || region.type === 'sign'));
+          (usedStrokeInpaint ||
+            region.bgColor === 'complex' ||
+            requestedMode === 'none' ||
+            region.type === 'sfx' ||
+            region.type === 'sign'));
 
       // Manga ALL-CAPS & shout/exclamation styling
       const uppercaseOn = settings.uppercaseSpeech !== false;
@@ -698,52 +1092,131 @@
 
       // Subtle horizontal condensation (0.92x) gives authentic Wild Words / Anime Ace comic proportion
       const condenseX = region.type === 'ui' ? 1.0 : 0.92;
-      const effectivePad = usedClosedBubble ? Math.max(2, Math.round(padPx * 0.5)) : padPx;
+      const effectivePad = usedClosedBubble ? Math.max(4, Math.round(padPx * 0.78)) : padPx;
       const innerW = Math.max(16, (tw - effectivePad * 2) / condenseX);
       const innerH = Math.max(14, th - effectivePad * 2);
       const targetMaxPx = isShout ? shoutMaxPx : dialogueMaxPx;
-      const fitted = fitTextToBox(ctx, displayText, innerW, innerH, fontFamily, fontStyleWeight, globalMinPx, targetMaxPx, fixedSize);
+      const isDialogueOrBox =
+        region.type === 'speech' || region.type === 'narration' || region.type === 'thought';
+      const align =
+        usedClosedBubble && isDialogueOrBox && !region.customAlignment
+          ? 'center'
+          : region.alignment || 'center';
 
-      ctx.save();
-      const centerX = tx + tw / 2;
-      const centerY = ty + th / 2;
-      ctx.translate(centerX, centerY);
-      if (region.rotation) {
-        ctx.rotate((region.rotation * Math.PI) / 180);
+      // Use true oval/bubble-contour-aware typesetting for closed speech/narration/thought bubbles
+      // so text hugs curved outlines & stepped narration frames instead of collapsing into a left-aligned box!
+      let contourFit = null;
+      const allowContour = usedClosedBubble && lay?.contour && !region.rotation && align === 'center';
+      if (allowContour) {
+        const scaledContour = {
+          minY: lay.contour.minY * invScaleY,
+          maxY: lay.contour.maxY * invScaleY,
+          maxWidth: lay.contour.maxWidth * invScaleX,
+          centroidX: lay.contour.centroidX * invScaleX,
+          centroidY: lay.contour.centroidY * invScaleY,
+          rows: lay.contour.rows.map((r) => ({
+            y: r.y * invScaleY,
+            left: r.left * invScaleX,
+            right: r.right * invScaleX,
+            width: r.width * invScaleX,
+            cx: r.cx * invScaleX
+          }))
+        };
+        contourFit = OT.fitTextToBubbleContour(
+          ctx,
+          displayText,
+          scaledContour,
+          fontFamily,
+          fontStyleWeight,
+          globalMinPx,
+          targetMaxPx,
+          fixedSize,
+          effectivePad,
+          condenseX
+        );
       }
-      if (condenseX !== 1.0) {
-        ctx.scale(condenseX, 1);
-      }
 
-      ctx.font = `${fontStyleWeight} ${fitted.fontSize}px ${fontFamily}`;
-      ctx.textBaseline = 'middle';
+      if (contourFit) {
+        ctx.save();
+        ctx.font = `${fontStyleWeight} ${contourFit.fontSize}px ${fontFamily}`;
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'center';
+        ctx.lineJoin = 'round';
+        ctx.miterLimit = 2;
 
-      const align = region.alignment || 'center';
-      ctx.textAlign = align;
-      const drawX =
-        align === 'left'
-          ? -innerW / 2
-          : align === 'right'
-            ? innerW / 2
-            : 0;
-
-      const totalBlockH = fitted.lines.length * fitted.lineHeight;
-      let startY = -totalBlockH / 2 + fitted.lineHeight / 2;
-
-      ctx.lineJoin = 'round';
-      ctx.miterLimit = 2;
-
-      for (const line of fitted.lines) {
-        if (needsStroke) {
-          ctx.strokeStyle = strokeColor;
-          ctx.lineWidth = Math.max(3, fitted.fontSize * (region.type === 'sfx' ? 0.24 : 0.18));
-          ctx.strokeText(line, drawX, startY);
+        for (let li = 0; li < contourFit.lines.length; li++) {
+          const line = contourFit.lines[li];
+          ctx.save();
+          ctx.translate(contourFit.lineCx[li], contourFit.lineY[li]);
+          if (condenseX !== 1.0) {
+            ctx.scale(condenseX, 1);
+          }
+          if (needsStroke) {
+            ctx.strokeStyle = strokeColor;
+            ctx.lineWidth = Math.max(3, contourFit.fontSize * 0.22);
+            ctx.strokeText(line, 0, 0);
+          }
+          ctx.fillStyle = textColor;
+          ctx.fillText(line, 0, 0);
+          ctx.restore();
         }
-        ctx.fillStyle = textColor;
-        ctx.fillText(line, drawX, startY);
-        startY += fitted.lineHeight;
+        ctx.restore();
+      } else {
+        // Ultra-skinny vertical borderless margin taglines/banners (e.g. left-margin vertical Japanese blurbs):
+        // Rotate -90 deg along the vertical strip so English text reads cleanly instead of 1-letter-per-line!
+        const autoVerticalRotate =
+          !usedClosedBubble &&
+          !region.rotation &&
+          tw < th * 0.3 &&
+          th >= 100 * resScale &&
+          /[A-Za-z0-9]/.test(displayText);
+        const effectiveRotation = autoVerticalRotate ? -90 : region.rotation || 0;
+        const fitW = autoVerticalRotate ? Math.max(16, (th - effectivePad * 2) / condenseX) : innerW;
+        const fitH = autoVerticalRotate ? Math.max(14, tw - Math.min(effectivePad, tw * 0.12) * 2) : innerH;
+        const boxMaxPx = autoVerticalRotate ? Math.max(globalMinPx + 2, Math.min(shoutMaxPx, Math.round(fitH * 0.9))) : targetMaxPx;
+
+        const fitted = fitTextToBox(ctx, displayText, fitW, fitH, fontFamily, fontStyleWeight, globalMinPx, boxMaxPx, fixedSize);
+
+        ctx.save();
+        const centerX = tx + tw / 2;
+        const centerY = ty + th / 2;
+        ctx.translate(centerX, centerY);
+        if (effectiveRotation) {
+          ctx.rotate((effectiveRotation * Math.PI) / 180);
+        }
+        if (condenseX !== 1.0) {
+          ctx.scale(condenseX, 1);
+        }
+
+        ctx.font = `${fontStyleWeight} ${fitted.fontSize}px ${fontFamily}`;
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = autoVerticalRotate ? 'center' : align;
+
+        const drawX =
+          !autoVerticalRotate && align === 'left'
+            ? -fitW / 2
+            : !autoVerticalRotate && align === 'right'
+              ? fitW / 2
+              : 0;
+
+        const totalBlockH = fitted.lines.length * fitted.lineHeight;
+        let startY = -totalBlockH / 2 + fitted.lineHeight / 2;
+
+        ctx.lineJoin = 'round';
+        ctx.miterLimit = 2;
+
+        for (const line of fitted.lines) {
+          if (needsStroke) {
+            ctx.strokeStyle = strokeColor;
+            ctx.lineWidth = Math.max(3.5, fitted.fontSize * (region.type === 'sfx' ? 0.28 : 0.24));
+            ctx.strokeText(line, drawX, startY);
+          }
+          ctx.fillStyle = textColor;
+          ctx.fillText(line, drawX, startY);
+          startY += fitted.lineHeight;
+        }
+        ctx.restore();
       }
-      ctx.restore();
 
       if (selectedRegionId != null && region.id === selectedRegionId) {
         ctx.save();
@@ -759,8 +1232,11 @@
   /**
    * Exports a crisp full-resolution PNG Blob of the translated image (supports both AI Redraw and Classic Overlay).
    */
-  OT.exportTranslatedPngBlob = function exportTranslatedPngBlob(sourceInfo, regions, settings, redrawnImg = null) {
-    return new Promise((resolve, reject) => {
+  OT.exportTranslatedPngBlob = async function exportTranslatedPngBlob(sourceInfo, regions, settings, redrawnImg = null) {
+    if (OT.ensureBundledFontsLoaded) {
+      await OT.ensureBundledFontsLoaded();
+    }
+    return await new Promise((resolve, reject) => {
       const canvas = document.createElement('canvas');
       canvas.width = sourceInfo.fullWidth;
       canvas.height = sourceInfo.fullHeight;

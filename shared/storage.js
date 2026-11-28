@@ -45,7 +45,10 @@ export function normalizeProfile(profile = {}) {
     visionModel: String(profile.visionModel || baseDefaults.visionModel).trim() || baseDefaults.visionModel,
     translationModel: String(profile.translationModel || '').trim(),
     useTwoStage: Boolean(profile.useTwoStage),
-    renderMode: profile.renderMode === 'overlay' ? 'overlay' : 'ai-redraw',
+    renderMode:
+      profile.renderMode === 'ai-redraw' || profile.renderMode === 'overlay'
+        ? profile.renderMode
+        : baseDefaults.renderMode,
     imageEditModel: String(profile.imageEditModel || baseDefaults.imageEditModel).trim() || baseDefaults.imageEditModel,
     imageEditProtocol: ['auto', 'chat-multimodal', 'images-edits'].includes(profile.imageEditProtocol)
       ? profile.imageEditProtocol
@@ -96,6 +99,15 @@ export function normalizeSettings(raw = {}) {
   merged.fontScale = Math.min(2.0, Math.max(0.5, Number(merged.fontScale) || 1.0));
   merged.minFontSize = Math.max(8, Number(merged.minFontSize) || 10);
   merged.maxFontSize = Math.max(merged.minFontSize + 4, Number(merged.maxFontSize) || 42);
+
+  // Seamlessly upgrade legacy default font stack so existing installs get the bundled WOFF2 comic font
+  if (
+    typeof merged.fontFamily === 'string' &&
+    merged.fontFamily.includes('"Wild Words"') &&
+    !merged.fontFamily.includes('"OmniTorii Manga"')
+  ) {
+    merged.fontFamily = DEFAULT_SETTINGS.fontFamily;
+  }
 
   return merged;
 }

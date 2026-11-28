@@ -590,6 +590,7 @@
       });
       shadow.getElementById('ed-align')?.addEventListener('change', (e) => {
         sel.alignment = e.target.value;
+        sel.customAlignment = true;
         renderCanvas();
       });
       shadow.getElementById('ed-fontsize')?.addEventListener('input', (e) => {
@@ -693,6 +694,11 @@
 
     renderSidebar();
     renderCanvas();
+    if (OT.ensureBundledFontsLoaded) {
+      OT.ensureBundledFontsLoaded().then(() => {
+        if (host.isConnected) renderCanvas();
+      });
+    }
   };
 
   OT.editorReady = true;

@@ -239,7 +239,7 @@ async function handleTranslateImage(message, sender) {
   }
 
   const fullHeight = message.fullHeight || slices[0].sliceHeight || slices[0].height || 1000;
-  const renderMode = message.renderModeOverride || profile.renderMode || 'ai-redraw';
+  const renderMode = message.renderModeOverride || profile.renderMode || 'overlay';
   const cacheKey = message.imageKey ? getCacheKey(message.imageKey, settings, profile, renderMode) : null;
 
   if (cacheKey && !message.bypassCache && translationCache.has(cacheKey)) {
@@ -354,6 +354,8 @@ async function handleTranslateImage(message, sender) {
         profile,
         settings,
         imageDataUrl: slice.dataUrl,
+        annotatedDataUrl: slice.annotatedDataUrl || null,
+        anchors: Array.isArray(slice.anchors) ? slice.anchors : [],
         imageWidth: slice.width,
         imageHeight: slice.height,
         sliceIndex: idx,

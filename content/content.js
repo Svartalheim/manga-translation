@@ -286,7 +286,7 @@
       state = {
         el,
         status: 'idle',
-        renderMode: 'ai-redraw',
+        renderMode: 'overlay',
         sourceInfo: null,
         redrawnImg: null,
         regions: [], // Overlay regions (or manual touch-up boxes when redrawnImg is set)
@@ -302,6 +302,66 @@
     return state;
   }
 
+  function getRenderedImageRect(el, sourceInfo) {
+    const rect = el.getBoundingClientRect();
+    let cs = null;
+    try {
+      cs = window.getComputedStyle(el);
+    } catch {
+      cs = null;
+    }
+
+    const bl = cs ? parseFloat(cs.borderLeftWidth) || 0 : 0;
+    const bt = cs ? parseFloat(cs.borderTopWidth) || 0 : 0;
+    const br = cs ? parseFloat(cs.borderRightWidth) || 0 : 0;
+    const bb = cs ? parseFloat(cs.borderBottomWidth) || 0 : 0;
+    const pl = cs ? parseFloat(cs.paddingLeft) || 0 : 0;
+    const pt = cs ? parseFloat(cs.paddingTop) || 0 : 0;
+    const pr = cs ? parseFloat(cs.paddingRight) || 0 : 0;
+    const pb = cs ? parseFloat(cs.paddingBottom) || 0 : 0;
+
+    let left = rect.left + bl + pl;
+    let top = rect.top + bt + pt;
+    let width = Math.max(0, rect.width - bl - br - pl - pr);
+    let height = Math.max(0, rect.height - bt - bb - pt - pb);
+
+    const fit = cs?.objectFit || '';
+    const natW = sourceInfo?.fullWidth || el.naturalWidth || 0;
+    const natH = sourceInfo?.fullHeight || el.naturalHeight || 0;
+    if (natW > 0 && natH > 0 && width > 0 && height > 0 && (fit === 'contain' || fit === 'scale-down')) {
+      const natRatio = natW / natH;
+      const boxRatio = width / height;
+      if (Math.abs(natRatio - boxRatio) > 0.002) {
+        let drawW = width;
+        let drawH = height;
+        if (boxRatio > natRatio) {
+          drawW = height * natRatio;
+        } else {
+          drawH = width / natRatio;
+        }
+        if (fit === 'scale-down') {
+          drawW = Math.min(drawW, natW);
+          drawH = Math.min(drawH, natH);
+        }
+        left += (width - drawW) * 0.5;
+        top += (height - drawH) * 0.5;
+        width = drawW;
+        height = drawH;
+      }
+    }
+
+    return { left, top, width, height, right: left + width, bottom: top + height };
+  }
+
+  function getOverlayHostOrigin() {
+    const host = document.getElementById('omnitorii-overlay-host');
+    if (host) {
+      const hr = host.getBoundingClientRect();
+      return { left: hr.left, top: hr.top };
+    }
+    return { left: -window.scrollX, top: -window.scrollY };
+  }
+
   function positionOverlayForState(state) {
     if (!state.overlayCanvas) return;
     if (!state.el.isConnected) {
@@ -309,14 +369,15 @@
       state.overlayCanvas = null;
       return;
     }
-    const rect = state.el.getBoundingClientRect();
+    const rect = getRenderedImageRect(state.el, state.sourceInfo);
     if (rect.width < 10 || rect.height < 10) {
       state.overlayCanvas.style.display = 'none';
       return;
     }
+    const origin = getOverlayHostOrigin();
     state.overlayCanvas.style.display = 'block';
-    state.overlayCanvas.style.left = `${rect.left + window.scrollX}px`;
-    state.overlayCanvas.style.top = `${rect.top + window.scrollY}px`;
+    state.overlayCanvas.style.left = `${rect.left - origin.left}px`;
+    state.overlayCanvas.style.top = `${rect.top - origin.top}px`;
     state.overlayCanvas.style.width = `${rect.width}px`;
     state.overlayCanvas.style.height = `${rect.height}px`;
     state.overlayCanvas.style.opacity =
@@ -325,16 +386,18 @@
 
   function positionToolbarForEl(el) {
     if (!floatingToolbar || !el || !el.isConnected) return;
-    const rect = el.getBoundingClientRect();
+    const state = items.get(el);
+    const rect = getRenderedImageRect(el, state?.sourceInfo);
     if (rect.width < 40 || rect.height < 40) {
       floatingToolbar.classList.remove('visible');
       return;
     }
-    const top = Math.max(4, rect.top + window.scrollY + 8);
-    const rightEdge = rect.right + window.scrollX - 8;
+    const origin = getOverlayHostOrigin();
+    const top = Math.max(4, rect.top - origin.top + 8);
+    const rightEdge = rect.right - origin.left - 8;
     floatingToolbar.classList.add('visible');
     const tbW = floatingToolbar.offsetWidth || 120;
-    const left = Math.max(rect.left + window.scrollX + 6, rightEdge - tbW);
+    const left = Math.max(rect.left - origin.left + 6, rightEdge - tbW);
     floatingToolbar.style.top = `${top}px`;
     floatingToolbar.style.left = `${left}px`;
   }
@@ -430,20 +493,22 @@
       state.overlayCanvas = c;
     }
 
-    const rect = state.el.getBoundingClientRect();
+    const rect = getRenderedImageRect(state.el, state.sourceInfo);
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const targetW = Math.min(state.sourceInfo.fullWidth, Math.max(Math.round(rect.width * dpr), 600));
     const ratio = state.sourceInfo.fullHeight / state.sourceInfo.fullWidth;
     state.overlayCanvas.width = Math.max(1, targetW);
     state.overlayCanvas.height = Math.max(1, Math.round(targetW * ratio));
 
+    // Composite the base image + cleaned bubbles + text onto ONE canvas so the viewport view is
+    // 100% pixel-identical to the exported PNG with zero possibility of border/scroll drift!
     OT.renderTranslatedCanvas({
       sourceImg: state.sourceInfo.image,
       redrawnImg: state.redrawnImg,
       regions: state.regions,
       settings,
       canvas: state.overlayCanvas,
-      includeBaseImage: false
+      includeBaseImage: true
     });
 
     positionOverlayForState(state);
@@ -535,6 +600,9 @@
         state.transcriptRegions = state.regions;
       }
 
+      if (OT.ensureBundledFontsLoaded) {
+        await OT.ensureBundledFontsLoaded();
+      }
       state.status = 'done';
       if (state.redrawnImg || state.regions.length > 0) {
         renderOverlayForState(state);

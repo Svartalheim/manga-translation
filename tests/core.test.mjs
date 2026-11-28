@@ -20,7 +20,8 @@ import {
   mapSliceRegionToFullImage,
   mergeStageTwoTranslations,
   normalizeBbox,
-  parseRegionsResponse
+  parseRegionsResponse,
+  resolveAnchorsAndDeoverlap
 } from '../shared/response-parser.js';
 import {
   buildEndpointUrl,
@@ -45,6 +46,7 @@ function loadContentModule(relPath) {
     Uint32Array,
     Int32Array,
     Float32Array,
+    Float64Array,
     DataView,
     Map,
     Blob,
@@ -384,8 +386,14 @@ test('settings normalization recovers safely from corrupted/partial storage', ()
   assert.equal(s.activeProfileId, s.profiles[0].id);
   assert.equal(s.maxConcurrency, 6);
   assert.equal(getActiveProfile(s).baseUrl, 'http://localhost:20128/v1');
-  assert.equal(getActiveProfile(s).renderMode, 'ai-redraw');
+  assert.equal(getActiveProfile(s).renderMode, 'overlay');
   assert.equal(s.profiles[1].providerType, 'gemini-aistudio');
+
+  // Legacy default font stack migrates automatically to include bundled OmniTorii Manga font
+  const migrated = normalizeSettings({
+    fontFamily: '"Wild Words", "CC Wild Words", "Anime Ace 2.0 BB", sans-serif'
+  });
+  assert.ok(migrated.fontFamily.includes('"OmniTorii Manga"'));
 });
 
 test('extractGeneratedImageFromResponse parses all OmniRoute/OpenAI/Gemini image response formats', () => {
@@ -986,4 +994,660 @@ test('Vertex AI Express: AQ.* key auto-falls back from AI Studio to aiplatform.g
   });
   assert.equal(trRes.regions[0].translation, 'Test');
   assert.ok(urls.some((u) => u.includes('aiplatform.googleapis.com/v1/publishers/google')));
+});
+
+test('Bundled manga WOFF2 fonts exist, have valid wOF2 headers, and are web-accessible in manifest', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
+  const war = manifest.web_accessible_resources || [];
+  assert.ok(
+    war.some((entry) => (entry.resources || []).includes('assets/fonts/*.woff2')),
+    'manifest.json should expose assets/fonts/*.woff2 via web_accessible_resources'
+  );
+
+  const fontFiles = [
+    'assets/fonts/comic-neue-400.woff2',
+    'assets/fonts/comic-neue-700.woff2',
+    'assets/fonts/comic-neue-700-italic.woff2',
+    'assets/fonts/bangers-400.woff2'
+  ];
+  for (const rel of fontFiles) {
+    const buf = fs.readFileSync(path.join(ROOT, rel));
+    assert.ok(buf.length > 5000, `${rel} should be a non-empty font file`);
+    assert.equal(buf.subarray(0, 4).toString('ascii'), 'wOF2', `${rel} should start with wOF2 magic bytes`);
+  }
+});
+
+test('bubble-cleaner: oval bubble produces curved contour profile and trims narrow tail', () => {
+  const W = 240;
+  const H = 260;
+  const rgba = new Uint8ClampedArray(W * H * 4);
+  // Fill page background with medium gray
+  for (let i = 0; i < W * H; i++) {
+    rgba[i * 4] = 160;
+    rgba[i * 4 + 1] = 160;
+    rgba[i * 4 + 2] = 160;
+    rgba[i * 4 + 3] = 255;
+  }
+
+  // Draw a tall oval speech bubble centered at (120, 120) with rx=64, ry=88, plus black border
+  const cx = 120;
+  const cy = 120;
+  const rx = 64;
+  const ry = 88;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const d = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2;
+      const idx = (y * W + x) * 4;
+      if (d <= 0.92) {
+        rgba[idx] = 255;
+        rgba[idx + 1] = 255;
+        rgba[idx + 2] = 255;
+      } else if (d <= 1.04) {
+        rgba[idx] = 15;
+        rgba[idx + 1] = 15;
+        rgba[idx + 2] = 15;
+      }
+    }
+  }
+  // Draw some dark kanji strokes inside
+  for (let y = 85; y < 155; y++) {
+    for (let x = 112; x < 128; x++) {
+      const idx = (y * W + x) * 4;
+      rgba[idx] = 12;
+      rgba[idx + 1] = 12;
+      rgba[idx + 2] = 12;
+    }
+  }
+
+  const cleaner = loadContentModule('content/bubble-cleaner.js');
+  const dom = cleaner.estimateDominantBackground(rgba, W, H, 80, 60, 80, 120);
+  const bubble = cleaner.detectClosedBubble(rgba, W, H, { x: 85, y: 65, w: 70, h: 110 }, dom);
+  assert.ok(bubble, 'Should detect closed oval bubble');
+  assert.ok(bubble.contour && bubble.contour.rows.length >= 6, 'Should produce multi-row contour profile');
+
+  const topRow = bubble.contour.rows[0];
+  const midRow = bubble.contour.rows[Math.floor(bubble.contour.rows.length / 2)];
+  const botRow = bubble.contour.rows[bubble.contour.rows.length - 1];
+  assert.ok(midRow.width > topRow.width * 1.15, 'Middle of oval should be wider than top tip');
+  assert.ok(midRow.width > botRow.width * 1.15, 'Middle of oval should be wider than bottom tip');
+});
+
+test('bubble-cleaner: outlined bubbleless text on dark background erases both white halo and dark core', () => {
+  const W = 200;
+  const H = 120;
+  const rgba = new Uint8ClampedArray(W * H * 4);
+  // Dark blazer background rgb(38, 40, 44)
+  for (let i = 0; i < W * H; i++) {
+    rgba[i * 4] = 38;
+    rgba[i * 4 + 1] = 40;
+    rgba[i * 4 + 2] = 44;
+    rgba[i * 4 + 3] = 255;
+  }
+
+  // Draw a white-outlined black square glyph (like バカだ over dark clothes):
+  // outer white halo [80..120, 45..75], inner black core [87..113, 52..68]
+  for (let y = 45; y <= 75; y++) {
+    for (let x = 80; x <= 120; x++) {
+      const idx = (y * W + x) * 4;
+      const isCore = x >= 87 && x <= 113 && y >= 52 && y <= 68;
+      const v = isCore ? 10 : 252;
+      rgba[idx] = v;
+      rgba[idx + 1] = v;
+      rgba[idx + 2] = v;
+    }
+  }
+
+  const cleaner = loadContentModule('content/bubble-cleaner.js');
+  const dom = cleaner.estimateDominantBackground(rgba, W, H, 76, 42, 48, 36);
+  const patch = cleaner.inpaintTextStrokesPatch(rgba, W, H, { x: 76, y: 42, w: 48, h: 36 }, dom);
+  assert.ok(patch, 'Should produce stroke-inpaint patch');
+
+  // Verify the dark center core pixel (100, 60) was hole-filled and reconstructed back to blazer rgb(~38,40,44)!
+  const lx = 100 - patch.x;
+  const ly = 60 - patch.y;
+  const pIdx = (ly * patch.w + lx) * 4;
+  assert.equal(patch.patchRgba[pIdx + 3], 255, 'Inner dark text core should be masked & reconstructed');
+  assert.ok(Math.abs(patch.patchRgba[pIdx] - 38) <= 10, `Expected reconstructed R~38, got ${patch.patchRgba[pIdx]}`);
+  assert.ok(patch.bg.r < 60 && patch.bg.g < 60 && patch.bg.b < 60, 'Reported clean bg should be dark');
+});
+
+test('image-processor: fitTextToBubbleContour hugs oval contour with narrower tip lines and wider belly lines', () => {
+  // Deterministic monospace mock canvas context (width = charCount * fontSize * 0.56)
+  const mockCtx = {
+    _fontSize: 16,
+    set font(v) {
+      const m = String(v).match(/(\d+(?:\.\d+)?)px/);
+      if (m) this._fontSize = Number(m[1]);
+    },
+    measureText(str) {
+      return { width: String(str).length * this._fontSize * 0.56 };
+    }
+  };
+
+  // Synthetic oval contour: height 200 (y: 20..220), max width 150 at y=120, tapering to ~65 at tips
+  const rows = [];
+  for (let i = 0; i <= 20; i++) {
+    const y = 20 + i * 10;
+    const ny = (y - 120) / 100;
+    const halfW = Math.max(28, 75 * Math.sqrt(Math.max(0.15, 1 - ny * ny)));
+    rows.push({ y, left: 100 - halfW, right: 100 + halfW, width: halfW * 2, cx: 100 });
+  }
+  const contour = { minY: 20, maxY: 220, maxWidth: 150, centroidX: 100, centroidY: 120, rows };
+
+  const proc = loadContentModule('content/image-processor.js');
+  const text = 'EVEN IF YOU ARE CARVING A RELIEF OF THE HERO INTO THE FULLY RESTORED PILLAR...';
+  const fit = proc.fitTextToBubbleContour(
+    mockCtx,
+    text,
+    contour,
+    '"OmniTorii Manga"',
+    '600',
+    10,
+    22,
+    null,
+    4,
+    0.92
+  );
+
+  assert.ok(fit, 'Should cleanly fit text into oval contour');
+  assert.ok(fit.lines.length >= 4, 'Should wrap across multiple contour rows');
+  assert.equal(fit.lines.join(' '), text, 'Should preserve every word without splitting mid-word');
+  assert.equal(fit.lineY.length, fit.lines.length);
+  assert.equal(fit.lineCx.length, fit.lines.length);
+
+  // Middle line should be allowed wider than top/bottom tip lines
+  const midIdx = Math.floor(fit.lines.length / 2);
+  assert.ok(
+    fit.lines[midIdx].length >= fit.lines[0].length || fit.lines[midIdx].length >= fit.lines[fit.lines.length - 1].length,
+    'Belly of oval should hold at least as much text as the narrow tips'
+  );
+});
+
+test('response-parser: clamps and snaps rotation angles cleanly', () => {
+  const res = parseRegionsResponse(JSON.stringify({
+    regions: [
+      { bbox: [100, 100, 200, 200], original: 'あ', translation: 'Tiny jitter', rotation: 3 },
+      { bbox: [300, 100, 400, 200], original: 'むちっ', translation: 'Squish', type: 'sfx', rotation: -52 },
+      { bbox: [500, 100, 600, 200], original: 'ドン', translation: 'Boom', type: 'sfx', rotation: 120 }
+    ]
+  }));
+  assert.equal(res[0].rotation, 0);
+  assert.equal(res[1].rotation, -52);
+  assert.equal(res[2].rotation, 75);
+});
+
+test('image-processor: fitTextToBubbleContour strictly clamps lines inside L-shaped stepped narration box', () => {
+  const mockCtx = {
+    _fontSize: 14,
+    set font(v) {
+      const m = String(v).match(/(\d+(?:\.\d+)?)px/);
+      if (m) this._fontSize = Number(m[1]);
+    },
+    measureText(str) {
+      return { width: String(str).length * this._fontSize * 0.56 };
+    }
+  };
+
+  // Stepped L-shape: top half shifted right [120..240], bottom half shifted left [20..150]
+  const rows = [];
+  for (let y = 20; y <= 200; y += 10) {
+    const isTop = y <= 110;
+    const left = isTop ? 120 : 20;
+    const right = isTop ? 240 : 150;
+    rows.push({ y, left, right, width: right - left, cx: (left + right) / 2 });
+  }
+  const contour = { minY: 20, maxY: 200, maxWidth: 130, centroidX: 130, centroidY: 110, rows };
+
+  const text = 'HE DOMINATES THE DWARF KINGDOM CONSTRUCTION INDUSTRY BY SUPPLYING TOP TOOLS.';
+  const fit = loadContentModule('content/image-processor.js').fitTextToBubbleContour(
+    mockCtx,
+    text,
+    contour,
+    '"OmniTorii Manga"',
+    '600',
+    10,
+    18,
+    null,
+    4,
+    0.92
+  );
+
+  assert.ok(fit, 'Should fit text into stepped narration contour');
+  mockCtx.font = `600 ${fit.fontSize}px "OmniTorii Manga"`;
+  for (let i = 0; i < fit.lines.length; i++) {
+    const y = fit.lineY[i];
+    const row = rows.reduce((best, r) => (Math.abs(r.y - y) < Math.abs(best.y - y) ? r : best), rows[0]);
+    const halfW = (mockCtx.measureText(fit.lines[i]).width * 0.92) / 2;
+    assert.ok(fit.lineCx[i] - halfW >= row.left - 1, `Line ${i} left edge escaped box border`);
+    assert.ok(fit.lineCx[i] + halfW <= row.right + 1, `Line ${i} right edge escaped box border`);
+  }
+});
+
+test('bubble-cleaner: detectPageBubbles finds text-filled speech bubbles in RTL order and skips empty white areas', () => {
+  const W = 400;
+  const H = 300;
+  const rgba = new Uint8ClampedArray(W * H * 4);
+  for (let i = 0; i < W * H; i++) {
+    rgba[i * 4] = 140;
+    rgba[i * 4 + 1] = 140;
+    rgba[i * 4 + 2] = 140;
+    rgba[i * 4 + 3] = 255;
+  }
+
+  const drawBox = (x1, y1, x2, y2, withGlyphs) => {
+    for (let y = y1; y <= y2; y++) {
+      for (let x = x1; x <= x2; x++) {
+        const idx = (y * W + x) * 4;
+        const isBorder = x <= x1 + 2 || x >= x2 - 2 || y <= y1 + 2 || y >= y2 - 2;
+        const v = isBorder ? 15 : 255;
+        rgba[idx] = v;
+        rgba[idx + 1] = v;
+        rgba[idx + 2] = v;
+      }
+    }
+    if (withGlyphs) {
+      // Draw 8 distinct small dark glyph blobs inside
+      for (let g = 0; g < 8; g++) {
+        const gx = x1 + 14 + (g % 2) * 24;
+        const gy = y1 + 14 + Math.floor(g / 2) * 16;
+        for (let dy = 0; dy < 7; dy++) {
+          for (let dx = 0; dx < 7; dx++) {
+            const idx = ((gy + dy) * W + (gx + dx)) * 4;
+            rgba[idx] = 15;
+            rgba[idx + 1] = 15;
+            rgba[idx + 2] = 15;
+          }
+        }
+      }
+    }
+  };
+
+  // Right bubble (should be #1 in manga RTL order), Left bubble (#2), Empty white shirt box (ignored!)
+  drawBox(280, 20, 380, 130, true);
+  drawBox(30, 30, 130, 140, true);
+  drawBox(160, 170, 260, 270, false);
+
+  const cleaner = loadContentModule('content/bubble-cleaner.js');
+  const bubbles = cleaner.detectPageBubbles(rgba, W, H);
+  assert.equal(bubbles.length, 2, 'Should detect both text-filled bubbles and skip empty white box');
+  assert.equal(bubbles[0].id, 1);
+  assert.equal(bubbles[1].id, 2);
+  assert.ok(bubbles[0].bbox[1] > bubbles[1].bbox[1], 'Right bubble should be #1 before left bubble #2');
+});
+
+test('response-parser: resolveAnchorsAndDeoverlap snaps drifted boxes, merges overlaps, and filters SFX when disabled', () => {
+  const anchors = [
+    { id: 1, bbox: [30, 720, 90, 940] },
+    { id: 2, bbox: [80, 80, 265, 280] },
+    { id: 3, bbox: [570, 20, 980, 370] }
+  ];
+
+  const raw = parseRegionsResponse(
+    JSON.stringify({
+      regions: [
+        // Drifted bbox on anchor 2 -> should snap strictly back to anchor 2!
+        { anchorId: 2, bbox: [80, 420, 220, 620], original: 'こりゃ', translation: 'The guy carved into it...' },
+        // Two overlapping fragments inside anchor 3 -> should merge without drawing text on top of text!
+        { anchorId: 3, bbox: [620, 180, 720, 340], original: 'モード', translation: 'Maud.' },
+        { anchorId: 3, bbox: [610, 120, 760, 350], original: 'アキナ商店', translation: 'Akina Trading Co. President' },
+        // Stray SFX should be dropped when translateSfx=false
+        { bbox: [540, 820, 660, 920], original: 'ふははっ', translation: 'BWAHAHA!', type: 'sfx' }
+      ]
+    }),
+    { anchors }
+  );
+
+  const resolved = resolveAnchorsAndDeoverlap(raw, { anchors, translateSfx: false });
+  assert.equal(resolved.length, 2, 'SFX filtered and overlapping anchor-3 fragments merged');
+  const b2 = resolved.find((r) => r.anchorId === 2);
+  assert.deepEqual(b2.bbox, [80, 80, 265, 280], 'Drifted anchor-2 bbox should snap to exact deterministic bubble');
+  const b3 = resolved.find((r) => r.anchorId === 3);
+  assert.deepEqual(b3.bbox, [570, 20, 980, 370], 'Merged anchor-3 region should lock to exact frame bbox');
+  assert.ok(b3.translation.includes('Maud.') && b3.translation.includes('Akina Trading Co. President'));
+});
+
+test('OmniRoute client: translateImageSlice uses annotatedDataUrl, temperature 0, and snaps Set-of-Mark anchors', async () => {
+  let sentBody = null;
+  const mockFetch = async (_url, opts) => {
+    sentBody = JSON.parse(opts.body);
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          model: 'antigravity/gemini-3.5-flash-lite',
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  regions: [
+                    // Model returns only anchorId (even omitting bbox) -> should resolve cleanly!
+                    { anchorId: 1, original: '嫌がるだろうな！', translation: 'Gonna hate this!', type: 'speech' }
+                  ]
+                })
+              }
+            }
+          ]
+        })
+    };
+  };
+
+  const res = await translateImageSlice({
+    profile: normalizeProfile({ ...DEFAULT_PROFILE, visionModel: 'antigravity/gemini-3.5-flash-lite' }),
+    settings: DEFAULT_SETTINGS,
+    imageDataUrl: 'data:image/jpeg;base64,CLEAN',
+    annotatedDataUrl: 'data:image/jpeg;base64,ANNOTATED_SOM',
+    anchors: [{ id: 1, bbox: [290, 700, 500, 925] }],
+    imageWidth: 713,
+    imageHeight: 1024,
+    fetchImpl: mockFetch
+  });
+
+  assert.equal(sentBody.temperature, 0, 'Should use deterministic temperature 0');
+  assert.equal(
+    sentBody.messages[1].content[1].image_url.url,
+    'data:image/jpeg;base64,ANNOTATED_SOM',
+    'Should send Set-of-Mark annotated image to Vision LLM'
+  );
+  assert.equal(res.regions.length, 1);
+  assert.deepEqual(res.regions[0].bbox, [290, 700, 500, 925]);
+});
+
+test('bubble-cleaner: horizontal pointy speech tail is amputated from contour profile so text stays centered in oval body', () => {
+  const W = 280;
+  const H = 240;
+  const rgba = new Uint8ClampedArray(W * H * 4);
+  for (let i = 0; i < W * H; i++) {
+    rgba[i * 4] = 130;
+    rgba[i * 4 + 1] = 130;
+    rgba[i * 4 + 2] = 130;
+    rgba[i * 4 + 3] = 255;
+  }
+
+  // Oval body centered at (190, 120) with rx=56, ry=90 (left body edge at x=134)
+  // PLUS a long pointy left tail stretching from x=140 all the way left to x=55 around y=120..140!
+  const cx = 190;
+  const cy = 120;
+  const rx = 56;
+  const ry = 90;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const d = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2;
+      // Triangular tail pointing left to (55, 136), height <= 22px
+      const tFrac = x >= 55 && x <= 145 ? (x - 55) / 90 : -1;
+      const tailHalfH = tFrac >= 0 ? 2 + tFrac * 10 : -1;
+      const tailCenterY = 136 - tFrac * 12;
+      const inTailInterior = tFrac >= 0 && Math.abs(y - tailCenterY) <= tailHalfH;
+      const inTailBorder = tFrac >= 0 && Math.abs(y - tailCenterY) <= tailHalfH + 3;
+
+      const idx = (y * W + x) * 4;
+      if (d <= 0.92 || inTailInterior) {
+        rgba[idx] = 255;
+        rgba[idx + 1] = 255;
+        rgba[idx + 2] = 255;
+      } else if (d <= 1.04 || inTailBorder) {
+        rgba[idx] = 15;
+        rgba[idx + 1] = 15;
+        rgba[idx + 2] = 15;
+      }
+    }
+  }
+  // Draw kanji strokes inside the oval body
+  for (let y = 85; y < 155; y++) {
+    for (let x = 180; x < 200; x++) {
+      const idx = (y * W + x) * 4;
+      rgba[idx] = 12;
+      rgba[idx + 1] = 12;
+      rgba[idx + 2] = 12;
+    }
+  }
+
+  const cleaner = loadContentModule('content/bubble-cleaner.js');
+  const dom = cleaner.estimateDominantBackground(rgba, W, H, 150, 60, 80, 120);
+  const bubble = cleaner.detectClosedBubble(rgba, W, H, { x: 155, y: 65, w: 70, h: 110 }, dom);
+  assert.ok(bubble && bubble.contour, 'Should detect tailed bubble with contour');
+
+  // Every contour row's left edge must stay inside the oval body (x >= 130), NEVER extending down the tail (x=55..120)!
+  const minContourLeft = Math.min(...bubble.contour.rows.map((r) => r.left));
+  assert.ok(minContourLeft >= 130, `Expected contour left >= 130 (tail amputated), got ${minContourLeft}`);
+  assert.ok(Math.abs(bubble.contour.centroidX - 190) <= 10, `Expected centroidX ~190, got ${bubble.contour.centroidX}`);
+});
+
+test('bubble-cleaner: stroke inpainting does NOT blur adjacent character art or spiky bubble borders', () => {
+  const W = 200;
+  const H = 200;
+  const rgba = new Uint8ClampedArray(W * H * 4);
+  for (let i = 0; i < W * H; i++) {
+    rgba[i * 4] = 255;
+    rgba[i * 4 + 1] = 255;
+    rgba[i * 4 + 2] = 255;
+    rgba[i * 4 + 3] = 255;
+  }
+
+  // Character arm / spiky border crossing into the top-right edge of box [60..140, 60..140]
+  for (let y = 30; y <= 75; y++) {
+    for (let x = 125; x <= 165; x++) {
+      const idx = (y * W + x) * 4;
+      rgba[idx] = 20;
+      rgba[idx + 1] = 20;
+      rgba[idx + 2] = 20;
+    }
+  }
+  // Isolated artwork blob 14px outside the box (previously caught by +28px corePad!)
+  for (let y = 38; y <= 46; y++) {
+    for (let x = 80; x <= 95; x++) {
+      const idx = (y * W + x) * 4;
+      rgba[idx] = 25;
+      rgba[idx + 1] = 25;
+      rgba[idx + 2] = 25;
+    }
+  }
+  // Genuine Japanese text glyph cleanly inside the box [90..108, 90..112]
+  for (let y = 90; y <= 112; y++) {
+    for (let x = 92; x <= 104; x++) {
+      const idx = (y * W + x) * 4;
+      rgba[idx] = 15;
+      rgba[idx + 1] = 15;
+      rgba[idx + 2] = 15;
+    }
+  }
+
+  const cleaner = loadContentModule('content/bubble-cleaner.js');
+  const patch = cleaner.inpaintTextStrokesPatch(
+    rgba,
+    W,
+    H,
+    { x: 60, y: 60, w: 80, h: 80 },
+    { r: 255, g: 255, b: 255, dominance: 0.85, isUniform: true }
+  );
+  assert.ok(patch, 'Should produce stroke-inpaint patch for interior text');
+
+  // Interior text pixel (98, 100) MUST be erased (alpha === 255, white)
+  const textIdx = ((100 - patch.y) * patch.w + (98 - patch.x)) * 4;
+  assert.equal(patch.patchRgba[textIdx + 3], 255, 'Interior text stroke should be erased');
+  assert.ok(patch.patchRgba[textIdx] >= 245, 'Erased text should match white background');
+
+  // Edge-crossing character arm pixel (132, 68) MUST remain untouched (alpha === 0)
+  const armIdx = ((68 - patch.y) * patch.w + (132 - patch.x)) * 4;
+  assert.equal(patch.patchRgba[armIdx + 3], 0, 'Character arm crossing box edge must NOT be blurred');
+
+  // Outside artwork pixel (85, 42) must not even be inside patch or must have alpha === 0
+  const outsideInPatch = 42 >= patch.y && 42 < patch.y + patch.h && 85 >= patch.x && 85 < patch.x + patch.w;
+  if (outsideInPatch) {
+    const outIdx = ((42 - patch.y) * patch.w + (85 - patch.x)) * 4;
+    assert.equal(patch.patchRgba[outIdx + 3], 0, 'Artwork outside text box must NOT be blurred');
+  }
+});
+
+test('image-processor: fitTextToBubbleContour wraps long hyphenated words cleanly at hyphen without shrinking tiny', () => {
+  const mockCtx = {
+    _fontSize: 16,
+    set font(v) {
+      const m = String(v).match(/(\d+(?:\.\d+)?)px/);
+      if (m) this._fontSize = Number(m[1]);
+    },
+    measureText(str) {
+      return { width: String(str).length * this._fontSize * 0.56 };
+    }
+  };
+
+  // Narrow vertical narration box (width 88px, height 180px)
+  const rows = [];
+  for (let y = 20; y <= 200; y += 10) {
+    rows.push({ y, left: 10, right: 98, width: 88, cx: 54 });
+  }
+  const contour = { minY: 20, maxY: 200, maxWidth: 88, centroidX: 54, centroidY: 110, rows };
+
+  const fit = loadContentModule('content/image-processor.js').fitTextToBubbleContour(
+    mockCtx,
+    'IN THIS "FEMALE-DOMINANT" WORLD—',
+    contour,
+    '"OmniTorii Manga"',
+    '600',
+    10,
+    18,
+    null,
+    4,
+    0.92
+  );
+
+  assert.ok(fit, 'Should fit hyphenated text cleanly');
+  assert.ok(fit.fontSize >= 14, `Expected readable fontSize >= 14px by breaking at hyphen, got ${fit.fontSize}px`);
+  assert.ok(
+    fit.lines.some((l) => l.includes('FEMALE-')) && fit.lines.some((l) => l.includes('DOMINANT')),
+    `Expected clean break at hyphen, got lines: ${JSON.stringify(fit.lines)}`
+  );
+});
+
+test('extractJsonFromText repairs bare/spaced minus signs and salvages truncated region arrays', () => {
+  // 1. Bare minus sign and spaced minus sign (exact "No number after minus sign" error!)
+  const repaired = extractJsonFromText(
+    '{"regions": [{"bbox": [10, 20, 100, 200], "translation": "Hi", "rotation": -}, {"bbox": [200, 20, 300, 200], "translation": "Tilted", "rotation": - 15}]}'
+  );
+  assert.equal(repaired.regions.length, 2);
+  assert.equal(repaired.regions[0].rotation, 0);
+  assert.equal(repaired.regions[1].rotation, -15);
+
+  // 2. Truncated output cut off mid-minus-sign on trailing object -> salvages earlier valid regions
+  const salvaged = extractJsonFromText(
+    '{"regions": [{"bbox": [10, 20, 100, 200], "translation": "Saved!"}, {"bbox": [200, 20, 300, -'
+  );
+  assert.equal(salvaged.regions.length, 1);
+  assert.equal(salvaged.regions[0].translation, 'Saved!');
+});
+
+test('OmniRoute client: automatically recovers a skipped high-confidence bubble anchor and drops English no-op credits', async () => {
+  let callCount = 0;
+  const mockFetch = async (_url, opts) => {
+    callCount++;
+    const body = JSON.parse(opts.body);
+    if (callCount === 1) {
+      // Pass 1 translates Anchor 1 + echoes English credit, but accidentally skips Anchor 2!
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            model: 'antigravity/gemini-3.5-flash-lite',
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    regions: [
+                      { anchorId: 1, original: '女が', translation: 'Women', type: 'narration' },
+                      {
+                        bbox: [900, 650, 940, 920],
+                        original: 'Presented by Kyoyasai & Nagi Saeki & Kakao',
+                        translation: 'Presented by Kyoyasai & Nagi Saeki & Kakao',
+                        type: 'sign'
+                      }
+                    ]
+                  })
+                }
+              }
+            ]
+          })
+      };
+    }
+    // Pass 2 should ask specifically for Badge [2]
+    assert.match(body.messages[1].content[0].text, /Badge \[2\]/);
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          model: 'antigravity/gemini-3.5-flash-lite',
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  regions: [
+                    {
+                      anchorId: 2,
+                      original: '男の人生のほぼ全てを握っている',
+                      translation: "Hold nearly complete control over a man's life.",
+                      type: 'narration'
+                    }
+                  ]
+                })
+              }
+            }
+          ]
+        })
+    };
+  };
+
+  const res = await translateImageSlice({
+    profile: normalizeProfile({ ...DEFAULT_PROFILE, visionModel: 'antigravity/gemini-3.5-flash-lite' }),
+    settings: DEFAULT_SETTINGS,
+    imageDataUrl: 'data:image/jpeg;base64,CLEAN',
+    annotatedDataUrl: 'data:image/jpeg;base64,ANNOTATED',
+    anchors: [
+      { id: 1, bbox: [458, 492, 519, 553], highConf: true },
+      { id: 2, bbox: [479, 112, 608, 250], highConf: true }
+    ],
+    imageWidth: 712,
+    imageHeight: 1024,
+    fetchImpl: mockFetch
+  });
+
+  assert.equal(callCount, 2, 'Should trigger 1 targeted recovery pass for missed Anchor 2');
+  assert.equal(res.regions.length, 2, 'Should contain Anchor 1 + recovered Anchor 2, with English credit dropped');
+  assert.ok(res.regions.some((r) => r.anchorId === 2 && /control over a man's life/i.test(r.translation)));
+});
+
+test('response-parser: strips duplicated neighbor bubble tail absorbed into a longer adjacent bubble', () => {
+  const anchors = [
+    { id: 2, bbox: [14, 386, 247, 703] },
+    { id: 3, bbox: [81, 80, 264, 279] }
+  ];
+  const resolved = resolveAnchorsAndDeoverlap(
+    [
+      {
+        id: 1,
+        anchorId: 2,
+        bbox: anchors[0].bbox,
+        original: 'おいおい棟梁…',
+        translation:
+          "Hey, hey, Boss... Even if you're carving this into the main pillar celebrating the hero's complete restoration... Whoever actually got carved here is...",
+        type: 'speech'
+      },
+      {
+        id: 2,
+        anchorId: 3,
+        bbox: anchors[1].bbox,
+        original: 'こりゃ彫られた本人は……',
+        translation: 'Whoever actually got carved here is...',
+        type: 'speech'
+      }
+    ],
+    { anchors, translateSfx: false }
+  );
+
+  assert.equal(resolved.length, 2);
+  const a2 = resolved.find((r) => r.anchorId === 2);
+  const a3 = resolved.find((r) => r.anchorId === 3);
+  assert.equal(a3.translation, 'Whoever actually got carved here is...');
+  assert.ok(!/whoever actually got carved/i.test(a2.translation), `Expected duplicate stripped, got: ${a2.translation}`);
+  assert.ok(/complete restoration/i.test(a2.translation));
 });

@@ -8,8 +8,9 @@ export const DEFAULT_PROFILE = {
   translationModel: '', // Empty = Single-pass vision mode; set a model ID for Two-stage mode
   useTwoStage: false,
 
-  // AI Smart Image Redraw (Image-to-Image generation/editing)
-  renderMode: 'ai-redraw', // 'ai-redraw' | 'overlay'
+  // Render Mode: 'overlay' works with ANY Vision LLM (clean local bubble cleaning + bundled manga font);
+  // 'ai-redraw' uses dedicated image-editing models (gemini-2.5-flash-image, Nano-Banana2, gpt-image-1).
+  renderMode: 'overlay', // 'overlay' | 'ai-redraw'
   imageEditModel: 'gemini-2.5-flash-image', // e.g. gemini-2.5-flash-image, Nano-Banana2, gpt-image-1, or OmniRoute combo
   imageEditProtocol: 'auto', // 'auto' | 'chat-multimodal' | 'images-edits'
   guidedRedraw: true, // Step 1: Vision LLM extracts exact script (with glossary/context) -> Step 2: Image model redraws with script
@@ -17,7 +18,7 @@ export const DEFAULT_PROFILE = {
 
   customHeaders: '{}',
   useJsonResponseFormat: true,
-  temperature: 0.2,
+  temperature: 0,
   maxTokens: 4096,
   timeoutMs: 120000
 };
@@ -38,7 +39,7 @@ export const DEFAULT_GEMINI_PROFILE = {
   imageEditQuality: 'high',
   customHeaders: '{}',
   useJsonResponseFormat: true,
-  temperature: 0.2,
+  temperature: 0,
   maxTokens: 4096,
   timeoutMs: 120000
 };
@@ -59,7 +60,7 @@ export const DEFAULT_VERTEX_EXPRESS_PROFILE = {
   imageEditQuality: 'high',
   customHeaders: '{}',
   useJsonResponseFormat: true,
-  temperature: 0.2,
+  temperature: 0,
   maxTokens: 4096,
   timeoutMs: 120000
 };
@@ -103,7 +104,7 @@ export const DEFAULT_SETTINGS = {
   sliceOverlap: 180,
 
   // Visual typesetting & cleaning
-  fontFamily: '"Wild Words", "CC Wild Words", "Anime Ace 2.0 BB", "Anime Ace", "Comic Neue", "Comic Sans MS", "Trebuchet MS", sans-serif',
+  fontFamily: '"Wild Words", "CC Wild Words", "Anime Ace 2.0 BB", "Anime Ace", "OmniTorii Manga", "Comic Neue", "Comic Sans MS", "Trebuchet MS", sans-serif',
   customFontName: '',
   cleanMode: 'auto', // auto | solid | inpaint | pill | none
   minFontSize: 10,
@@ -165,18 +166,23 @@ export const TARGET_LANGUAGES = [
 export const FONT_PRESETS = [
   {
     id: 'manga-lettering',
-    label: 'Manga Lettering / Wild Words (Default)',
-    css: '"Wild Words", "CC Wild Words", "Anime Ace 2.0 BB", "Anime Ace", "Comic Neue", "Comic Sans MS", "Trebuchet MS", sans-serif'
+    label: 'Manga Lettering (Bundled Comic / Wild Words)',
+    css: '"Wild Words", "CC Wild Words", "Anime Ace 2.0 BB", "Anime Ace", "OmniTorii Manga", "Comic Neue", "Comic Sans MS", "Trebuchet MS", sans-serif'
+  },
+  {
+    id: 'bundled-comic',
+    label: 'OmniTorii Comic (Always Bundled)',
+    css: '"OmniTorii Manga", "Comic Neue", sans-serif'
   },
   {
     id: 'comic-classic',
     label: 'Comic Classic',
-    css: '"Comic Sans MS", "Chalkboard SE", "Marker Felt", cursive, sans-serif'
+    css: '"OmniTorii Manga", "Comic Sans MS", "Chalkboard SE", "Marker Felt", cursive, sans-serif'
   },
   {
     id: 'bold-impact',
-    label: 'Manga Shout / Impact',
-    css: '"Bangers", "Impact", "Arial Black", sans-serif'
+    label: 'Manga Shout / Bangers (Bundled)',
+    css: '"OmniTorii Shout", "Bangers", "Impact", "Arial Black", sans-serif'
   },
   {
     id: 'modern-sans',
