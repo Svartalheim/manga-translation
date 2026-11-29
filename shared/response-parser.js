@@ -501,33 +501,51 @@ function mergeTwoRegions(a, b, forceBbox = null) {
 export function resolveAnchorsAndDeoverlap(regions, { anchors = [], translateSfx = true } = {}) {
   if (!Array.isArray(regions) || regions.length === 0) return [];
 
-  // 1. Respect translateSfx === false strictly AND skip no-op regions already written in the target
-  // language (e.g. English credits like "Presented by Kyoyasai & Nagi Saeki & Kakao")!
+  const anchorMap = new Map();
+  const anchorObjMap = new Map();
+  if (Array.isArray(anchors)) {
+    for (const a of anchors) {
+      if (a && Number.isFinite(Number(a.id)) && Array.isArray(a.bbox) && a.bbox.length === 4) {
+        const aid = Number(a.id);
+        anchorMap.set(aid, a.bbox);
+        anchorObjMap.set(aid, a);
+      }
+    }
+  }
+
+  // 1. Respect translateSfx === false (while preserving short speech exclamations inside highConf
+  // speech bubbles, e.g. フッ -> "Hmph.") AND skip no-op regions already written in target language!
   const normCmp = (s) =>
     String(s || '')
       .toLowerCase()
       .replace(/[^a-z0-9\u00c0-\u024f]+/g, '');
-  let working = regions.filter((r) => {
-    if (!r?.bbox || !r.translation) return false;
-    if (!translateSfx && r.type === 'sfx') return false;
+  let working = [];
+  for (const rawItem of regions) {
+    let r = rawItem;
+    if (!r?.bbox || !r.translation) continue;
+    if (!translateSfx && r.type === 'sfx') {
+      const aid = r.anchorId != null ? Number(r.anchorId) : null;
+      const aObj = aid != null ? anchorObjMap.get(aid) : null;
+      const aBbox = aid != null ? anchorMap.get(aid) : null;
+      if (
+        aObj?.highConf === true &&
+        aBbox &&
+        (computeIoU(r.bbox, aBbox) >= 0.08 || computeContainment(r.bbox, aBbox) >= 0.25)
+      ) {
+        r = { ...r, type: 'speech' };
+      } else {
+        continue;
+      }
+    }
     if (r.original && r.anchorId == null) {
       const nOrig = normCmp(r.original);
       const nTr = normCmp(r.translation);
       // Only drop if original is purely Latin/ASCII (>= 6 alnum chars) and matches translation verbatim
       if (nOrig.length >= 6 && nOrig === nTr && /^[\x00-\x7F\s\p{P}]+$/u.test(r.original)) {
-        return false;
+        continue;
       }
     }
-    return true;
-  });
-
-  const anchorMap = new Map();
-  if (Array.isArray(anchors)) {
-    for (const a of anchors) {
-      if (a && Number.isFinite(Number(a.id)) && Array.isArray(a.bbox) && a.bbox.length === 4) {
-        anchorMap.set(Number(a.id), a.bbox);
-      }
-    }
+    working.push(r);
   }
 
   // 2. Group anchored regions by anchorId & snap/clamp them to exact deterministic bubble geometry
@@ -536,6 +554,18 @@ export function resolveAnchorsAndDeoverlap(regions, { anchors = [], translateSfx
 
   for (const r of working) {
     if (r.anchorId != null && anchorMap.has(r.anchorId)) {
+      const aBbox = anchorMap.get(r.anchorId);
+      const aObj = anchorObjMap.get(r.anchorId);
+      // Prevent floating SFX from outside a bubble from hijacking a high-confidence speech bubble anchor
+      if (
+        r.type === 'sfx' &&
+        aObj?.highConf === true &&
+        computeIoU(r.bbox, aBbox) < 0.08 &&
+        computeContainment(r.bbox, aBbox) < 0.25
+      ) {
+        unanchored.push({ ...r, anchorId: null });
+        continue;
+      }
       const list = byAnchor.get(r.anchorId) || [];
       list.push(r);
       byAnchor.set(r.anchorId, list);
@@ -585,15 +615,16 @@ export function resolveAnchorsAndDeoverlap(regions, { anchors = [], translateSfx
   // 3. Snap unanchored regions that overlap an unclaimed anchor, or keep bubbleless regions intact
   for (const r of unanchored) {
     let snapped = r;
-    if (r.type !== 'sfx' && r.bgColor !== 'complex' && anchorMap.size > 0) {
+    if (r.type !== 'sfx' && anchorMap.size > 0) {
       let bestAnchorId = null;
       let bestOverlap = 0;
       for (const [aid, aBbox] of anchorMap) {
         if (byAnchor.has(aid)) continue;
         const iou = computeIoU(r.bbox, aBbox);
         const cont = computeContainment(r.bbox, aBbox);
+        const isMatch = r.bgColor === 'complex' ? cont >= 0.75 : iou >= 0.28 || cont >= 0.6;
         const score = Math.max(iou, cont * 0.75);
-        if (score > bestOverlap && (iou >= 0.28 || cont >= 0.6)) {
+        if (score > bestOverlap && isMatch) {
           bestOverlap = score;
           bestAnchorId = aid;
         }
@@ -606,12 +637,17 @@ export function resolveAnchorsAndDeoverlap(regions, { anchors = [], translateSfx
     resolved.push(snapped);
   }
 
-  // 4. Final global anti-collision pass: merge any two colliding boxes so text NEVER overlaps text!
+  // 4. Final global anti-collision pass: merge colliding unanchored/same-anchor boxes so text NEVER
+  // overlaps text — while NEVER merging two distinct deterministic bubble anchors whose outer
+  // rectangles happen to overlap (e.g. a small oval tucked under a curved neighbor's belly/tail)!
   const finalList = [];
   for (const r of resolved) {
     let hitIdx = -1;
     for (let i = 0; i < finalList.length; i++) {
       const existing = finalList[i];
+      if (existing.anchorId != null && r.anchorId != null && existing.anchorId !== r.anchorId) {
+        continue;
+      }
       if (
         computeIoU(existing.bbox, r.bbox) >= 0.35 ||
         computeContainment(existing.bbox, r.bbox) >= 0.55
@@ -634,8 +670,8 @@ export function resolveAnchorsAndDeoverlap(regions, { anchors = [], translateSfx
     }
   }
 
-  // 5. Deduplicate absorbed neighbor fragments: if a longer bubble absorbed an adjacent bubble's
-  // exact translation at its start or end (e.g. after missed-bubble recovery), strip the duplicate!
+  // 5. Drop nearby exact-duplicate hallucinations (e.g., model outputs a sentence inside an anchored
+  // bubble AND echoes the exact same sentence unanchored onto an adjacent character's face!).
   const normalizeWords = (s) =>
     String(s || '')
       .toLowerCase()
@@ -643,41 +679,119 @@ export function resolveAnchorsAndDeoverlap(regions, { anchors = [], translateSfx
       .replace(/\s+/g, ' ')
       .trim();
 
+  const dropped = new Set();
   for (let i = 0; i < finalList.length; i++) {
-    const shorter = finalList[i];
+    if (dropped.has(i)) continue;
+    const a = finalList[i];
+    const normA = normalizeWords(a.translation);
+    const wordsA = normA ? normA.split(' ') : [];
+    if (wordsA.length < 2 && normA.length < 8) continue;
+    const aCx = (a.bbox[1] + a.bbox[3]) * 0.5;
+    const aCy = (a.bbox[0] + a.bbox[2]) * 0.5;
+    const aAnchored = a.anchorId != null;
+
+    for (let j = i + 1; j < finalList.length; j++) {
+      if (dropped.has(j)) continue;
+      const b = finalList[j];
+      if (normalizeWords(b.translation) !== normA) continue;
+      const bAnchored = b.anchorId != null;
+      if (aAnchored === bAnchored && wordsA.length < 3 && normA.length < 14) continue;
+      const bCx = (b.bbox[1] + b.bbox[3]) * 0.5;
+      const bCy = (b.bbox[0] + b.bbox[2]) * 0.5;
+      const dist = Math.hypot(aCx - bCx, aCy - bCy);
+      if (dist <= 420) {
+        // Prefer the anchored bubble copy; drop the unanchored ghost duplicate!
+        if (bAnchored && !aAnchored) {
+          dropped.add(i);
+          break;
+        } else {
+          dropped.add(j);
+        }
+      }
+    }
+  }
+  const dedupedList = finalList.filter((_, idx) => !dropped.has(idx));
+
+  // 6. Deduplicate absorbed neighbor fragments: if a longer bubble absorbed an adjacent bubble's
+  // exact translation at its start or end (e.g. after missed-bubble recovery), strip the duplicate!
+  for (let i = 0; i < dedupedList.length; i++) {
+    const shorter = dedupedList[i];
     const shortRaw = (shorter.translation || '').trim();
     const shortNorm = normalizeWords(shortRaw);
     const shortWords = shortNorm ? shortNorm.split(' ') : [];
-    // Only strip multi-word phrases (>= 3 words, >= 12 chars) so intentional short exclamations aren't touched
-    if (shortWords.length < 3 || shortNorm.length < 12) continue;
+    // Strip multi-word phrases (>= 2 words and >= 9 chars, e.g. "Big brother!" or "Whoever got carved...")
+    if (shortWords.length < 2 || shortNorm.length < 9) continue;
 
     // Build a punctuation/case-tolerant regex matching the phrase at the start or end of a longer bubble
     const escapedWords = shortWords.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    const tailRe = new RegExp(`[\\s,;:.!?\\-—…"'“”‘’]*${escapedWords.join('[\\s\\p{P}]+')}[\\s\\p{P}]*$`, 'iu');
+    const tailRe = new RegExp(`\\s+${escapedWords.join('[\\s\\p{P}]+')}[\\s\\p{P}]*$`, 'iu');
     const headRe = new RegExp(`^[\\s\\p{P}]*${escapedWords.join('[\\s\\p{P}]+')}[\\s,;:.!?\\-—…"'“”‘’]+`, 'iu');
 
-    for (let j = 0; j < finalList.length; j++) {
+    for (let j = 0; j < dedupedList.length; j++) {
       if (i === j) continue;
-      const longer = finalList[j];
+      const longer = dedupedList[j];
       const longRaw = (longer.translation || '').trim();
-      if (longRaw.length <= shortRaw.length + 10) continue;
+      if (longRaw.length <= shortRaw.length + 5) continue;
 
       if (tailRe.test(longRaw)) {
         const trimmed = longRaw.replace(tailRe, '').trim();
-        if (trimmed.length >= 8) {
+        if (trimmed.length >= 6) {
           // Preserve clean trailing punctuation if stripping removed it awkwardly
           longer.translation = /[.!?…—-]$/.test(trimmed) ? trimmed : `${trimmed}...`;
         }
       } else if (headRe.test(longRaw)) {
         const trimmed = longRaw.replace(headRe, '').trim();
-        if (trimmed.length >= 8) {
+        if (trimmed.length >= 6) {
           longer.translation = trimmed;
         }
       }
     }
   }
 
-  return finalList.map((r, i) => ({ ...r, id: i + 1 }));
+  // 7. Drop unanchored combined-ghost duplicates whose words/phrases are already covered by nearby
+  // anchored bubbles (e.g. a floating duplicate over black panel art right next to recovered figure-8 lobes).
+  const finalFiltered = dedupedList.filter((u) => {
+    if (u.anchorId != null) return true;
+    const uNorm = normalizeWords(u.translation);
+    const uWords = uNorm ? uNorm.split(' ').filter(Boolean) : [];
+    if (uWords.length < 4) return true;
+
+    const uCx = (u.bbox[1] + u.bbox[3]) * 0.5;
+    const uCy = (u.bbox[0] + u.bbox[2]) * 0.5;
+    const nearbyAnchored = dedupedList.filter((a) => {
+      if (a.anchorId == null) return false;
+      const aCx = (a.bbox[1] + a.bbox[3]) * 0.5;
+      const aCy = (a.bbox[0] + a.bbox[2]) * 0.5;
+      return Math.hypot(uCx - aCx, uCy - aCy) <= 420;
+    });
+    if (nearbyAnchored.length === 0) return true;
+
+    const anchoredWords = new Set();
+    const anchoredNormPadded = [];
+    for (const a of nearbyAnchored) {
+      const aNorm = normalizeWords(a.translation);
+      if (!aNorm) continue;
+      anchoredNormPadded.push(` ${aNorm} `);
+      for (const w of aNorm.split(' ')) {
+        if (w) anchoredWords.add(w);
+      }
+    }
+
+    const matchedFrac = uWords.filter((w) => anchoredWords.has(w)).length / uWords.length;
+    if (matchedFrac < 0.80) return true;
+
+    let hasShared3Gram = false;
+    for (let k = 0; k <= uWords.length - 3; k++) {
+      const gram = ` ${uWords[k]} ${uWords[k + 1]} ${uWords[k + 2]} `;
+      if (anchoredNormPadded.some((an) => an.includes(gram))) {
+        hasShared3Gram = true;
+        break;
+      }
+    }
+    return !hasShared3Gram;
+  });
+
+  return finalFiltered.map((r, i) => ({ ...r, id: i + 1 }));
 }
 
 /**
@@ -695,12 +809,23 @@ export function findMissingHighConfAnchors(regions = [], anchors = []) {
     if (!a || !Array.isArray(a.bbox) || a.bbox.length !== 4) continue;
     if (a.highConf === false) continue;
     if (claimedIds.has(Number(a.id))) continue;
-    // Also consider claimed if an unanchored region already overlaps this bubble substantially
-    const alreadyCovered = regions.some(
-      (r) =>
-        r?.bbox &&
-        (computeIoU(r.bbox, a.bbox) >= 0.22 || computeContainment(r.bbox, a.bbox) >= 0.45)
-    );
+    // Only consider covered if an unanchored region substantially overlaps inside this bubble
+    // (never let an outside box clipping an empty corner of the outer rectangle suppress recovery!)
+    const aArea = Math.max(1, (a.bbox[2] - a.bbox[0]) * (a.bbox[3] - a.bbox[1]));
+    const alreadyCovered = regions.some((r) => {
+      if (!r?.bbox) return false;
+      if (computeIoU(r.bbox, a.bbox) >= 0.28) return true;
+      const cont = computeContainment(r.bbox, a.bbox);
+      if (cont < 0.65) return false;
+      const rCx = (r.bbox[1] + r.bbox[3]) * 0.5;
+      const rCy = (r.bbox[0] + r.bbox[2]) * 0.5;
+      const centerInside =
+        rCy >= a.bbox[0] && rCy <= a.bbox[2] && rCx >= a.bbox[1] && rCx <= a.bbox[3];
+      if (!centerInside) return false;
+      const iy = Math.max(0, Math.min(r.bbox[2], a.bbox[2]) - Math.max(r.bbox[0], a.bbox[0]));
+      const ix = Math.max(0, Math.min(r.bbox[3], a.bbox[3]) - Math.max(r.bbox[1], a.bbox[1]));
+      return iy * ix >= aArea * 0.12;
+    });
     if (!alreadyCovered) {
       missing.push(a);
     }

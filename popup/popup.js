@@ -204,18 +204,60 @@ async function checkConnection(showDetailBanner = false) {
   }
 }
 
+function matchesDomainList(host, list = []) {
+  if (!host) return false;
+  return (list || []).some((d) => host === d || host.endsWith(`.${d}`));
+}
+
+function isCurrentSiteEnabledBySettings() {
+  if (!currentHostname || !settings) return false;
+  if (matchesDomainList(currentHostname, settings.disabledDomains)) return false;
+  return (
+    matchesDomainList(currentHostname, settings.enabledDomains) ||
+    matchesDomainList(currentHostname, settings.autoTranslateDomains)
+  );
+}
+
+function syncPageEnableUi(enabled, available = true) {
+  const chk = $('chk-page-enabled');
+  const card = $('page-switch-card');
+  const sub = $('page-switch-sub');
+  const targetLabel = currentHostname ? `${currentHostname}/*` : 'this file';
+
+  if (!available) {
+    chk.checked = false;
+    chk.disabled = true;
+    card.classList.remove('active');
+    card.classList.add('disabled');
+    sub.textContent = 'Unavailable on browser internal pages';
+    return;
+  }
+
+  chk.disabled = false;
+  chk.checked = Boolean(enabled);
+  card.classList.remove('disabled');
+  card.classList.toggle('active', Boolean(enabled));
+  sub.textContent = enabled ? `Active on ${targetLabel}` : `Off on ${currentHostname || 'this page'}`;
+}
+
 async function refreshPageStatus() {
   if (!currentTab?.id || !/^https?:|^file:/i.test(currentTab.url || '')) {
     $('page-counts').textContent = 'N/A';
+    syncPageEnableUi(false, false);
     return;
   }
+  const siteEnabled = isCurrentSiteEnabledBySettings();
   try {
     const res = await chrome.tabs.sendMessage(currentTab.id, { type: MSG.CMD_GET_PAGE_STATUS });
     if (res?.ok) {
       $('page-counts').textContent = `${res.translatedCount} / ${res.eligibleCount}`;
+      syncPageEnableUi(currentHostname ? siteEnabled : Boolean(res.pageEnabled), true);
+    } else {
+      syncPageEnableUi(siteEnabled, true);
     }
   } catch {
     $('page-counts').textContent = 'Ready';
+    syncPageEnableUi(siteEnabled, true);
   }
 }
 
@@ -245,6 +287,50 @@ async function init() {
   $('btn-footer-options').addEventListener('click', () => chrome.runtime.openOptionsPage());
   $('btn-test-conn').addEventListener('click', () => checkConnection(true));
   $('btn-refresh-models').addEventListener('click', () => checkConnection(true));
+
+  $('chk-page-enabled').addEventListener('change', async (e) => {
+    const enabled = e.target.checked;
+    try {
+      if (currentHostname) {
+        const matchHost = (d) => currentHostname === d || currentHostname.endsWith(`.${d}`);
+        const enabledSet = new Set(settings.enabledDomains || []);
+        const autoList = settings.autoTranslateDomains || [];
+        const disabledList = settings.disabledDomains || [];
+
+        if (enabled) {
+          enabledSet.add(currentHostname);
+          await persistSettings({
+            enabledDomains: [...enabledSet],
+            disabledDomains: disabledList.filter((d) => !matchHost(d))
+          });
+        } else {
+          await persistSettings({
+            enabledDomains: [...enabledSet].filter((d) => !matchHost(d)),
+            autoTranslateDomains: autoList.filter((d) => !matchHost(d))
+          });
+        }
+      }
+
+      // Immediately sync active tab (also handles file:// tabs and pre-existing tabs without reload)
+      await sendToActiveTab({
+        type: MSG.CMD_SET_PAGE_ENABLED,
+        enabled,
+        notify: true
+      }).catch(() => null);
+
+      syncPageEnableUi(enabled, true);
+      showBanner(
+        enabled
+          ? `Enabled on ${currentHostname ? `${currentHostname}/*` : 'this page'}`
+          : `Disabled on ${currentHostname || 'this page'}`,
+        'ok'
+      );
+      refreshPageStatus();
+    } catch (err) {
+      syncPageEnableUi(!enabled, true);
+      showBanner(`Cannot toggle on this site: ${err.message}`, 'err');
+    }
+  });
 
   $('profile-select').addEventListener('change', async (e) => {
     await persistSettings({ activeProfileId: e.target.value });
@@ -297,6 +383,7 @@ async function init() {
     if (e.target.checked) set.add(currentHostname);
     else set.delete(currentHostname);
     await persistSettings({ autoTranslateDomains: [...set] });
+    refreshPageStatus();
   });
 
   $('btn-translate-all').addEventListener('click', async () => {

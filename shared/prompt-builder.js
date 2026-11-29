@@ -28,6 +28,7 @@ function formatAnchorsBlock(anchors = []) {
     list,
     '- For EVERY numbered badge that encloses readable speech/narration/caption text, you MUST include a JSON entry with `"anchorId": <badge number>` and its `"bbox"` (you may copy the badge bbox above — we lock anchored bubbles to their exact pixel geometry!).',
     '- NEVER skip a numbered bubble that has Japanese/foreign dialogue inside it, and NEVER merge two different numbered bubbles (e.g. [2] and [3]) into a single entry even if they continue the same sentence!',
+    '- STRICT BADGE-CONTENT MATCH: Before setting `"anchorId": N`, verify that the exact foreign text you transcribed is PHYSICALLY INSIDE red box [N]. NEVER put floating SFX or remarks from outside a box (such as アハハハ or むぐむぐ) into a nearby speech bubble\'s `anchorId`, and NEVER place dialogue on empty hair, faces, or blank background outside its red box.',
     '- If a numbered badge landed on a non-text area (e.g. a window, shirt, or unreadable background prop), simply omit that badge number.',
     '- For readable text OUTSIDE all numbered red boxes (e.g. bubbleless remarks or dark bubbles), include it normally with its own `"bbox"` and omit `"anchorId"`.'
   ].join('\n');

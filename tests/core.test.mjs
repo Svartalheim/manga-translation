@@ -5,7 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
-import { DEFAULT_GEMINI_PROFILE, DEFAULT_PROFILE, DEFAULT_SETTINGS } from '../shared/constants.js';
+import { DEFAULT_GEMINI_PROFILE, DEFAULT_PROFILE, DEFAULT_SETTINGS, MSG } from '../shared/constants.js';
 import { getActiveProfile, normalizeProfile, normalizeSettings } from '../shared/storage.js';
 import {
   buildImageRedrawPrompt,
@@ -17,12 +17,17 @@ import {
   computeIoU,
   deduplicateRegions,
   extractJsonFromText,
+  findMissingHighConfAnchors,
   mapSliceRegionToFullImage,
   mergeStageTwoTranslations,
   normalizeBbox,
   parseRegionsResponse,
   resolveAnchorsAndDeoverlap
 } from '../shared/response-parser.js';
+import {
+  postprocessOnnxDetections,
+  rgbaToOnnxInputFloat32
+} from '../shared/onnx-postprocess.js';
 import {
   buildEndpointUrl,
   extractGeneratedImageFromResponse,
@@ -1650,4 +1655,544 @@ test('response-parser: strips duplicated neighbor bubble tail absorbed into a lo
   assert.equal(a3.translation, 'Whoever actually got carved here is...');
   assert.ok(!/whoever actually got carved/i.test(a2.translation), `Expected duplicate stripped, got: ${a2.translation}`);
   assert.ok(/complete restoration/i.test(a2.translation));
+});
+
+test('page enablement: defaults OFF, syncs MSG constants, and normalizes enabledDomains', () => {
+  const utils = loadContentModule('content/utils.js');
+  assert.equal(MSG.CMD_SET_PAGE_ENABLED, 'OMNITORII_CMD_SET_PAGE_ENABLED');
+  assert.equal(utils.MSG.CMD_SET_PAGE_ENABLED, MSG.CMD_SET_PAGE_ENABLED);
+
+  const defaults = normalizeSettings({});
+  assert.deepEqual(defaults.enabledDomains, []);
+
+  const custom = normalizeSettings({ enabledDomains: [' MangaDex.org ', '', 'mangadex.org', 'rawkuma.com'] });
+  assert.deepEqual(custom.enabledDomains, ['mangadex.org', 'rawkuma.com']);
+
+  // Verify popup HTML includes the default-OFF Enable on this page switch (unchecked attribute absent)
+  const popupHtml = fs.readFileSync(path.join(ROOT, 'popup/popup.html'), 'utf8');
+  assert.match(popupHtml, /id="chk-page-enabled"/);
+  assert.doesNotMatch(popupHtml, /id="chk-page-enabled"[^>]*checked/);
+});
+
+test('response-parser: drops nearby unanchored exact-duplicate ghost text and strips 2-word absorbed tails', () => {
+  const anchors = [
+    { id: 1, bbox: [297, 109, 449, 264] },
+    { id: 2, bbox: [482, 575, 782, 858] },
+    { id: 3, bbox: [629, 533, 790, 655] }
+  ];
+  const resolved = resolveAnchorsAndDeoverlap(
+    [
+      // Anchored bubble + unanchored ghost duplicate on character's face right next to it
+      {
+        id: 1,
+        anchorId: 1,
+        bbox: anchors[0].bbox,
+        original: 'フッ、大した相手じゃなかったな',
+        translation: "Heh, for its size, it wasn't much of a fight.",
+        type: 'speech'
+      },
+      {
+        id: 2,
+        anchorId: null,
+        bbox: [200, 180, 340, 360],
+        original: 'フッ、大した相手じゃなかったな',
+        translation: "Heh, for its size, it wasn't much of a fight.",
+        type: 'speech'
+      },
+      // 2-word bubble ("Big brother!") absorbed onto adjacent bubble ("Alex-san! Big brother!")
+      {
+        id: 3,
+        anchorId: 2,
+        bbox: anchors[1].bbox,
+        original: 'アレックスさん',
+        translation: 'Alex-san! Big brother!',
+        type: 'speech'
+      },
+      {
+        id: 4,
+        anchorId: 3,
+        bbox: anchors[2].bbox,
+        original: 'お兄さーん',
+        translation: 'Big brother!',
+        type: 'speech'
+      }
+    ],
+    { anchors, translateSfx: false }
+  );
+
+  assert.equal(resolved.length, 3, 'Unanchored ghost duplicate should be dropped');
+  assert.equal(
+    resolved.filter((r) => /wasn't much of a fight/i.test(r.translation)).length,
+    1,
+    'Only the anchored bubble copy should remain'
+  );
+  const alex = resolved.find((r) => r.anchorId === 2);
+  assert.equal(alex.translation, 'Alex-san!', '2-word absorbed tail "Big brother!" should be stripped');
+});
+
+test('bubble-cleaner: detectPageBubbles rejects blush-shaded face while detecting high-res nameplate', () => {
+  const cleaner = loadContentModule('content/bubble-cleaner.js');
+  const W = 1020;
+  const H = 1440;
+  const rgba = new Uint8ClampedArray(W * H * 4);
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = 110;
+    rgba[i + 1] = 110;
+    rgba[i + 2] = 110;
+    rgba[i + 3] = 255;
+  }
+
+  // 1. Blush-shaded white anime face oval at (750, 300): mostly gray blush + a few thin eye lines
+  for (let y = 180; y <= 420; y++) {
+    for (let x = 640; x <= 860; x++) {
+      const d = ((x - 750) / 96) ** 2 + ((y - 300) / 112) ** 2;
+      const idx = (y * W + x) * 4;
+      if (d <= 0.92) {
+        rgba[idx] = 255; rgba[idx + 1] = 255; rgba[idx + 2] = 255;
+      } else if (d <= 1.03) {
+        rgba[idx] = 15; rgba[idx + 1] = 15; rgba[idx + 2] = 15;
+      }
+    }
+  }
+  // Gray blush shading bands (lum=175) inside face
+  for (let y = 300; y <= 332; y++) {
+    for (let x = 685; x <= 815; x++) {
+      const idx = (y * W + x) * 4;
+      rgba[idx] = 175; rgba[idx + 1] = 175; rgba[idx + 2] = 175;
+    }
+  }
+  // Small eye/mouth strokes (4 separate dark dots/lines -> fewer than 16 substantial glyphs)
+  for (let g = 0; g < 4; g++) {
+    const gx = 700 + g * 28;
+    for (let dy = 0; dy < 8; dy++) {
+      for (let dx = 0; dx < 12; dx++) {
+        const idx = ((270 + dy) * W + (gx + dx)) * 4;
+        rgba[idx] = 18; rgba[idx + 1] = 18; rgba[idx + 2] = 18;
+      }
+    }
+  }
+
+  // 2. Dense rectangular character nameplate at [300..520, 600..690]
+  for (let y = 600; y <= 690; y++) {
+    for (let x = 300; x <= 520; x++) {
+      const idx = (y * W + x) * 4;
+      const border = x <= 302 || x >= 518 || y <= 602 || y >= 688;
+      const v = border ? 12 : 255;
+      rgba[idx] = v; rgba[idx + 1] = v; rgba[idx + 2] = v;
+    }
+  }
+  for (let row = 0; row < 2; row++) {
+    for (let col = 0; col < 6; col++) {
+      const gx = 325 + col * 28;
+      const gy = 620 + row * 28;
+      for (let dy = 0; dy < 14; dy++) {
+        for (let dx = 0; dx < 14; dx++) {
+          const idx = ((gy + dy) * W + (gx + dx)) * 4;
+          rgba[idx] = 15; rgba[idx + 1] = 15; rgba[idx + 2] = 15;
+        }
+      }
+    }
+  }
+
+  const bubbles = cleaner.detectPageBubbles(rgba, W, H);
+  assert.equal(bubbles.length, 1, `Expected only the nameplate bubble, got ${JSON.stringify(bubbles)}`);
+  assert.equal(bubbles[0].highConf, true);
+  assert.ok(bubbles[0].bbox[0] >= 400 && bubbles[0].bbox[2] <= 500, 'Detected box should match the nameplate');
+});
+
+test('bubble-cleaner: regionHasVisibleTextStrokes rejects uniform dark hair and keeps real strokes', () => {
+  const cleaner = loadContentModule('content/bubble-cleaner.js');
+  const W = 240;
+  const H = 200;
+  const rgba = new Uint8ClampedArray(W * H * 4);
+  for (let i = 0; i < W * H; i++) {
+    rgba[i * 4] = 14;
+    rgba[i * 4 + 1] = 14;
+    rgba[i * 4 + 2] = 14;
+    rgba[i * 4 + 3] = 255;
+  }
+
+  // Draw white-outlined text strokes inside [135..225, 30..110]
+  for (let k = 0; k < 4; k++) {
+    const bx = 148 + k * 18;
+    for (let y = 45; y <= 85; y++) {
+      for (let x = bx; x <= bx + 11; x++) {
+        const idx = (y * W + x) * 4;
+        const inner = x >= bx + 3 && x <= bx + 8 && y >= 50 && y <= 80;
+        const v = inner ? 16 : 250;
+        rgba[idx] = v; rgba[idx + 1] = v; rgba[idx + 2] = v;
+      }
+    }
+  }
+
+  assert.equal(
+    cleaner.regionHasVisibleTextStrokes(rgba, W, H, { x: 20, y: 20, w: 100, h: 100 }),
+    false,
+    'Uniform dark hair should be rejected'
+  );
+  assert.equal(
+    cleaner.regionHasVisibleTextStrokes(rgba, W, H, { x: 135, y: 30, w: 90, h: 80 }),
+    true,
+    'White-outlined SFX strokes on dark background must be kept'
+  );
+});
+
+test('response-parser: prevents distant floating SFX from hijacking a highConf speech anchor', () => {
+  const anchors = [
+    { id: 1, bbox: [10, 560, 165, 695], highConf: true },
+    { id: 2, bbox: [65, 360, 230, 520], highConf: true }
+  ];
+  const resolved = resolveAnchorsAndDeoverlap(
+    [
+      {
+        id: 1,
+        anchorId: 1,
+        bbox: [260, 620, 345, 700],
+        original: 'アハハハ',
+        translation: 'AHAHAHA!',
+        type: 'sfx'
+      },
+      {
+        id: 2,
+        anchorId: 2,
+        bbox: [75, 370, 220, 510],
+        original: '反応がいちいち可愛いですね',
+        translation: 'Your reactions are so cute!',
+        type: 'speech'
+      }
+    ],
+    { anchors, translateSfx: true }
+  );
+
+  const sfx = resolved.find((r) => r.type === 'sfx');
+  const speech = resolved.find((r) => r.type === 'speech');
+  assert.ok(sfx && sfx.anchorId == null, 'Distant SFX must lose hijacked anchorId');
+  assert.deepEqual(sfx.bbox, [260, 620, 345, 700], 'Distant SFX must stay at its own artwork bbox');
+  assert.equal(speech.anchorId, 2, 'Speech bubble must keep its anchorId');
+  assert.deepEqual(speech.bbox, [65, 360, 230, 520], 'Drifted speech box must still snap to anchor 2');
+});
+
+test('bubble-cleaner: detectPageBubbles splits diagonal conjoined figure-8 double bubble into 2 lobes without splitting single oval', () => {
+  const cleaner = loadContentModule('content/bubble-cleaner.js');
+  const W = 500;
+  const H = 500;
+  const rgba = new Uint8ClampedArray(W * H * 4);
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = 135; rgba[i + 1] = 135; rgba[i + 2] = 135; rgba[i + 3] = 255;
+  }
+
+  const inFig8 = (x, y, pad = 0) =>
+    Math.hypot((x - 365) / (52 + pad), (y - 125) / (58 + pad)) <= 1 ||
+    Math.hypot((x - 290) / (55 + pad), (y - 215) / (62 + pad)) <= 1 ||
+    Math.hypot((x - 327) / (18 + pad), (y - 170) / (18 + pad)) <= 1;
+
+  const inSingle = (x, y, pad = 0) =>
+    Math.hypot((x - 110) / (55 + pad), (y - 350) / (75 + pad)) <= 1;
+
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const idx = (y * W + x) * 4;
+      if (inFig8(x, y, 0) || inSingle(x, y, 0)) {
+        rgba[idx] = 255; rgba[idx + 1] = 255; rgba[idx + 2] = 255;
+      } else if (inFig8(x, y, 3.5) || inSingle(x, y, 3.5)) {
+        rgba[idx] = 14; rgba[idx + 1] = 14; rgba[idx + 2] = 14;
+      }
+    }
+  }
+
+  const paintGlyphs = (xStart, yStart, cols, rows) => {
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const gx = xStart + c * 15;
+        const gy = yStart + r * 14;
+        for (let dy = 0; dy < 7; dy++) {
+          for (let dx = 0; dx < 7; dx++) {
+            const idx = ((gy + dy) * W + (gx + dx)) * 4;
+            rgba[idx] = 15; rgba[idx + 1] = 15; rgba[idx + 2] = 15;
+          }
+        }
+      }
+    }
+  };
+
+  paintGlyphs(340, 98, 3, 4);
+  paintGlyphs(265, 188, 3, 4);
+  paintGlyphs(86, 315, 3, 4);
+
+  const bubbles = cleaner.detectPageBubbles(rgba, W, H);
+  assert.equal(bubbles.length, 3, `Expected 2 figure-8 lobes + 1 single oval = 3 anchors, got ${JSON.stringify(bubbles)}`);
+  assert.ok(bubbles.every((b) => b.highConf), 'All 3 speech bubble anchors should be highConf');
+});
+
+test('bubble-cleaner: planPageCleaning flood-fills unanchored speech bubble even when seed bbox is much smaller than full bubble', () => {
+  const cleaner = loadContentModule('content/bubble-cleaner.js');
+  const W = 500;
+  const H = 500;
+  const rgba = new Uint8ClampedArray(W * H * 4);
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = 120; rgba[i + 1] = 120; rgba[i + 2] = 120; rgba[i + 3] = 255;
+  }
+
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const d = ((x - 250) / 80) ** 2 + ((y - 250) / 100) ** 2;
+      const idx = (y * W + x) * 4;
+      if (d <= 0.93) {
+        rgba[idx] = 255; rgba[idx + 1] = 255; rgba[idx + 2] = 255;
+      } else if (d <= 1.03) {
+        rgba[idx] = 12; rgba[idx + 1] = 12; rgba[idx + 2] = 12;
+      }
+    }
+  }
+
+  // Two dark text blocks inside the large bubble
+  for (let y = 185; y <= 225; y++) {
+    for (let x = 232; x <= 268; x++) {
+      const idx = (y * W + x) * 4;
+      rgba[idx] = 14; rgba[idx + 1] = 14; rgba[idx + 2] = 14;
+    }
+  }
+  for (let y = 265; y <= 315; y++) {
+    for (let x = 232; x <= 268; x++) {
+      const idx = (y * W + x) * 4;
+      rgba[idx] = 14; rgba[idx + 1] = 14; rgba[idx + 2] = 14;
+    }
+  }
+
+  const plan = cleaner.planPageCleaning(
+    rgba,
+    W,
+    H,
+    [{ type: 'speech', anchored: false, box: { x: 225, y: 182, w: 48, h: 46 } }],
+    'auto'
+  );
+
+  assert.equal(plan.layouts[0].usedClosedBubble, true, 'Full closed bubble must still be whiteout-cleaned');
+  assert.equal(plan.patches.length, 1);
+  const patch = plan.patches[0];
+  const lx = 250 - patch.x;
+  const ly = 290 - patch.y;
+  const pIdx = (ly * patch.w + lx) * 4;
+  assert.equal(patch.patchRgba[pIdx + 3], 255, 'Lower text pixel inside bubble must be covered by clean patch');
+  assert.ok(patch.patchRgba[pIdx] >= 245, 'Lower text pixel inside bubble must be erased to white');
+});
+
+test('response-parser: outside ghost box does not suppress findMissingHighConfAnchors and is dropped once lobes are anchored', () => {
+  const anchors = [
+    { id: 1, bbox: [88, 755, 262, 912], highConf: true },
+    { id: 2, bbox: [232, 638, 450, 882], highConf: true }
+  ];
+
+  // Unanchored ghost sitting on black artwork OUTSIDE anchor 2's bubble (clipping its outer bbox right edge)
+  const ghostOnly = [
+    {
+      id: 1,
+      anchorId: null,
+      bbox: [255, 860, 380, 975],
+      original: 'アレックス 攻撃スキルが少ないお前は',
+      translation: "Alex. You don't have many attack skills,",
+      type: 'speech',
+      bgColor: 'complex'
+    }
+  ];
+
+  const missing = findMissingHighConfAnchors(ghostOnly, anchors);
+  assert.equal(missing.length, 2, 'Outside ghost must NOT suppress recovery of anchors 1 & 2');
+
+  const combined = [
+    ...ghostOnly,
+    {
+      id: 2,
+      anchorId: 1,
+      bbox: anchors[0].bbox,
+      original: 'アレックス',
+      translation: 'Alex.',
+      type: 'speech'
+    },
+    {
+      id: 3,
+      anchorId: 2,
+      bbox: anchors[1].bbox,
+      original: '攻撃スキルが少ないお前は',
+      translation: "You don't have many attack skills,",
+      type: 'speech'
+    }
+  ];
+
+  const resolved = resolveAnchorsAndDeoverlap(combined, { anchors, translateSfx: false });
+  assert.equal(resolved.length, 2, 'Unanchored combined ghost should be dropped once both lobes are anchored');
+  assert.ok(resolved.every((r) => r.anchorId != null), 'Only the two anchored lobe regions should remain');
+});
+
+test('ONNX runtime assets, MV3 offscreen manifest permissions, and settings default cleanly', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
+  assert.ok((manifest.permissions || []).includes('offscreen'), 'manifest.json must declare "offscreen" permission');
+  const csp = manifest.content_security_policy?.extension_pages || '';
+  assert.match(csp, /'wasm-unsafe-eval'/, 'extension_pages CSP must allow WebAssembly compilation');
+
+  const requiredAssets = [
+    'vendor/ort/ort.wasm.min.mjs',
+    'vendor/ort/ort-wasm-simd-threaded.mjs',
+    'vendor/ort/ort-wasm-simd-threaded.wasm',
+    'assets/models/detector-v4-s_int8.onnx',
+    'offscreen/onnx-detector.html',
+    'offscreen/onnx-detector.js'
+  ];
+  for (const rel of requiredAssets) {
+    const abs = path.join(ROOT, rel);
+    assert.ok(fs.existsSync(abs) && fs.statSync(abs).size > 0, `Missing or empty ONNX asset: ${rel}`);
+  }
+
+  const utils = loadContentModule('content/utils.js');
+  assert.equal(MSG.OFFSCREEN_DETECT_BUBBLES, 'OMNITORII_OFFSCREEN_DETECT_BUBBLES');
+  assert.equal(utils.MSG.OFFSCREEN_DETECT_BUBBLES, MSG.OFFSCREEN_DETECT_BUBBLES);
+
+  assert.equal(normalizeSettings({}).useOnnxDetector, true);
+  assert.equal(normalizeSettings({ useOnnxDetector: false }).useOnnxDetector, false);
+});
+
+test('onnx-postprocess: preprocesses RGBA cleanly and runs class-aware NMS, watermark filtering, and RTL sorting', () => {
+  // 1. Preprocessing 1:1 and resized
+  const rgba640 = new Uint8ClampedArray(640 * 640 * 4);
+  rgba640[0] = 255; rgba640[1] = 128; rgba640[2] = 0; rgba640[3] = 255;
+  const exact = rgbaToOnnxInputFloat32(rgba640, 640, 640, 640);
+  assert.equal(exact.length, 3 * 640 * 640);
+  assert.equal(exact[0], 1);
+  assert.ok(Math.abs(exact[640 * 640] - 128 / 255) < 1e-5);
+  assert.equal(exact[2 * 640 * 640], 0);
+
+  const rgbaSmall = new Uint8ClampedArray(320 * 480 * 4).fill(255);
+  const resized = rgbaToOnnxInputFloat32(rgbaSmall, 320, 480, 640);
+  assert.equal(resized.length, 3 * 640 * 640);
+  assert.ok(Math.abs(resized[0] - 1) < 1e-5);
+
+  // 2. Postprocessing: [x1, y1, x2, y2] in 0..1000
+  const labels = BigInt64Array.from([
+    0n, // Left bubble with higher score? No, right bubble first in RTL!
+    0n, // Duplicate overlapping left bubble with lower score (suppressed by NMS)
+    0n, // Empty low-score bubble (< 0.72, no text_bubble -> dropped)
+    1n, // text_bubble inside left bubble
+    1n, // High-score orphan text_bubble (borderless speech -> rescued)
+    2n, // Top-left corner scanlation watermark (dropped)
+    2n  // Real floating text_free
+  ]);
+  const boxes = new Float32Array([
+    100, 60, 260, 220,   // left bubble [60,100,220,260]
+    104, 62, 258, 218,   // duplicate overlap
+    650, 700, 820, 860,  // empty false positive
+    130, 90, 190, 190,   // text inside left bubble
+    760, 50, 880, 210,   // right borderless orphan text_bubble [50,760,210,880]
+    40, 10, 210, 48,     // RawLazy top-left watermark [10,40,48,210]
+    400, 320, 470, 460   // real text_free [320,400,460,470]
+  ]);
+  const scores = new Float32Array([0.91, 0.76, 0.55, 0.88, 0.79, 0.82, 0.74]);
+
+  const anchors = postprocessOnnxDetections({
+    labels,
+    boxes,
+    scores,
+    imageWidth: 713,
+    imageHeight: 1024
+  });
+
+  assert.equal(anchors.length, 3, `Expected right orphan, left bubble, and floating text_free; got ${JSON.stringify(anchors)}`);
+  assert.equal(anchors[0].kind, 'text_bubble', 'Right-side borderless bubble must sort first in RTL order');
+  assert.equal(anchors[0].highConf, true);
+  assert.equal(anchors[1].kind, 'bubble', 'Left bubble must sort second with duplicate NMS-suppressed');
+  assert.equal(anchors[1].highConf, true);
+  assert.equal(anchors[2].kind, 'text_free');
+  assert.equal(anchors[2].highConf, false);
+});
+
+test('response-parser: preserves short speech exclamation tagged as sfx inside highConf bubble when translateSfx is false', () => {
+  const anchors = [
+    { id: 1, bbox: [55, 448, 152, 548], highConf: true },
+    { id: 2, bbox: [47, 107, 200, 237], highConf: true }
+  ];
+
+  const resolved = resolveAnchorsAndDeoverlap(
+    [
+      {
+        id: 1,
+        anchorId: 1,
+        bbox: [55, 448, 152, 548],
+        original: 'フッ',
+        translation: 'Hmph.',
+        type: 'sfx'
+      },
+      {
+        id: 2,
+        anchorId: 2,
+        bbox: [240, 320, 420, 390], // Distant outside anchor 2 -> still dropped!
+        original: 'ドサッ',
+        translation: 'Thud',
+        type: 'sfx'
+      },
+      {
+        id: 3,
+        anchorId: null,
+        bbox: [600, 700, 680, 760],
+        original: 'ザッ',
+        translation: 'Rustle',
+        type: 'sfx'
+      }
+    ],
+    { anchors, translateSfx: false }
+  );
+
+  assert.equal(resolved.length, 1, 'Only speech-bubble exclamation フッ should survive when translateSfx=false');
+  assert.equal(resolved[0].translation, 'Hmph.');
+  assert.equal(resolved[0].type, 'speech');
+  assert.equal(resolved[0].anchorId, 1);
+});
+
+test('bubble-cleaner: planPageCleaning cleanly flood-fills narrow white bubble over dark panel wall from ONNX outer bbox', () => {
+  const cleaner = loadContentModule('content/bubble-cleaner.js');
+  const W = 400;
+  const H = 300;
+  const rgba = new Uint8ClampedArray(W * H * 4);
+  // Dark maroon background panel
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = 95; rgba[i + 1] = 58; rgba[i + 2] = 60; rgba[i + 3] = 255;
+  }
+
+  // Narrow vertical white oval speech bubble [80..136, 90..210] with 2px black border
+  for (let y = 90; y <= 210; y++) {
+    for (let x = 80; x <= 136; x++) {
+      const idx = (y * W + x) * 4;
+      const isBorder = x <= 82 || x >= 134 || y <= 92 || y >= 208;
+      const v = isBorder ? 12 : 254;
+      rgba[idx] = v; rgba[idx + 1] = v; rgba[idx + 2] = v;
+    }
+  }
+  // Dense dark vertical kanji strokes inside (avoiding center pixel noise? no, gaps keep white dominant ~75%)
+  for (let k = 0; k < 5; k++) {
+    const gy = 104 + k * 19;
+    for (let y = gy; y < gy + 10; y++) {
+      for (let x = 101; x <= 115; x++) {
+        const idx = (y * W + x) * 4;
+        rgba[idx] = 14; rgba[idx + 1] = 14; rgba[idx + 2] = 14;
+      }
+    }
+  }
+
+  // ONNX outer bbox extends 5px past all edges onto the dark maroon panel wall
+  const plan = cleaner.planPageCleaning(
+    rgba,
+    W,
+    H,
+    [{ type: 'speech', anchored: true, box: { x: 75, y: 85, w: 66, h: 130 } }],
+    'auto'
+  );
+
+  const lay = plan.layouts[0];
+  assert.equal(lay.usedClosedBubble, true, 'Narrow white bubble must be cleaned via closed flood-fill');
+  assert.ok(lay.bg.r >= 240 && lay.bg.g >= 240 && lay.bg.b >= 240, `Clean bg must be white, got ${JSON.stringify(lay.bg)}`);
+  assert.ok(
+    lay.textRect.x >= 75 &&
+      lay.textRect.y >= 85 &&
+      lay.textRect.x + lay.textRect.w <= 141 &&
+      lay.textRect.y + lay.textRect.h <= 215,
+    `textRect must stay strictly inside bubble instead of escaping onto dark wall: ${JSON.stringify(lay.textRect)}`
+  );
 });

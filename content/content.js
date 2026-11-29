@@ -3,6 +3,7 @@
   const OT = (globalThis.__OMNITORII__ = globalThis.__OMNITORII__ || {});
 
   let settings = null;
+  let pageEnabledOverride = null; // null = OFF by default (unless domain is in enabledDomains/autoTranslateDomains)
   let overlaysVisible = true;
   let batchCancelled = false;
   let batchRunning = false;
@@ -251,8 +252,53 @@
     return (settings?.disabledDomains || []).some((d) => host === d || host.endsWith(`.${d}`));
   }
 
-  function isAutoTranslateActive() {
+  function isDomainAllowedByRule() {
+    const host = location.hostname.toLowerCase();
+    if (!host) return false;
+    const matchHost = (d) => host === d || host.endsWith(`.${d}`);
+    return (
+      (settings?.enabledDomains || []).some(matchHost) ||
+      (settings?.autoTranslateDomains || []).some(matchHost)
+    );
+  }
+
+  function isPageEnabled() {
+    if (pageEnabledOverride !== null) return pageEnabledOverride;
     if (isDomainDisabled()) return false;
+    return isDomainAllowedByRule();
+  }
+
+  function setPageEnabled(enabled, { notify = false } = {}) {
+    pageEnabledOverride = Boolean(enabled);
+    if (!pageEnabledOverride) {
+      batchCancelled = true;
+      hoveredEl = null;
+      if (hideToolbarTimer) {
+        clearTimeout(hideToolbarTimer);
+        hideToolbarTimer = null;
+      }
+      floatingToolbar?.classList.remove('visible');
+      if (intersectionObserver) {
+        intersectionObserver.disconnect();
+        intersectionObserver = null;
+      }
+    } else {
+      setupAutoTranslateObserver();
+    }
+    for (const state of items.values()) {
+      if (state.overlayCanvas) positionOverlayForState(state);
+    }
+    if (notify) {
+      OT.showToast(
+        pageEnabledOverride ? 'OmniTorii enabled on this page' : 'OmniTorii paused on this page',
+        'info',
+        1600
+      );
+    }
+  }
+
+  function isAutoTranslateActive() {
+    if (!isPageEnabled()) return false;
     if (settings?.autoTranslate) return true;
     const host = location.hostname.toLowerCase();
     return (settings?.autoTranslateDomains || []).some((d) => host === d || host.endsWith(`.${d}`));
@@ -381,7 +427,7 @@
     state.overlayCanvas.style.width = `${rect.width}px`;
     state.overlayCanvas.style.height = `${rect.height}px`;
     state.overlayCanvas.style.opacity =
-      overlaysVisible && !state.peekingOriginal ? '1' : '0';
+      isPageEnabled() && overlaysVisible && !state.peekingOriginal ? '1' : '0';
   }
 
   function positionToolbarForEl(el) {
@@ -596,7 +642,9 @@
         state.regions = [];
       } else {
         state.redrawnImg = null;
-        state.regions = res.regions || [];
+        state.regions = OT.filterEmptyHallucinatedRegions
+          ? OT.filterEmptyHallucinatedRegions(sourceInfo, res.regions || [])
+          : (res.regions || []);
         state.transcriptRegions = state.regions;
       }
 
@@ -624,8 +672,9 @@
         } else if (state.regions.length === 0) {
           OT.showToast('No translatable text detected in this image.', 'info', 2400);
         } else {
+          const detTag = res.detectorUsed === 'onnx' ? ' · ONNX' : '';
           OT.showToast(
-            `Translated ${state.regions.length} block(s) via ${res.modelUsed || 'OmniRoute'} in ${res.latencyMs || 0}ms${cacheTag}`,
+            `Translated ${state.regions.length} block(s) via ${res.modelUsed || 'OmniRoute'}${detTag} in ${res.latencyMs || 0}ms${cacheTag}`,
             'success',
             2400
           );
@@ -809,7 +858,7 @@
     document.addEventListener(
       'mouseover',
       (e) => {
-        if (!settings?.showHoverButton || isDomainDisabled()) return;
+        if (!isPageEnabled() || !settings?.showHoverButton) return;
         const target = e.target;
         if (!(target instanceof HTMLImageElement || target instanceof HTMLCanvasElement)) return;
         if (!isEligibleElement(target)) return;
@@ -867,7 +916,20 @@
       switch (msg?.type) {
         case OT.MSG.SETTINGS_UPDATED: {
           settings = msg.settings;
-          // Re-render existing overlays with new typography/cleaning preferences
+          // Respect updated persisted site rules across all open tabs on this domain
+          if (location.hostname) {
+            pageEnabledOverride = null;
+          }
+          if (!isPageEnabled()) {
+            batchCancelled = true;
+            hoveredEl = null;
+            if (hideToolbarTimer) {
+              clearTimeout(hideToolbarTimer);
+              hideToolbarTimer = null;
+            }
+            floatingToolbar?.classList.remove('visible');
+          }
+          // Re-render existing overlays with new typography/cleaning preferences & site visibility
           for (const state of items.values()) {
             if (state.status === 'done' && state.sourceInfo) {
               renderOverlayForState(state);
@@ -877,17 +939,23 @@
           return { ok: true };
         }
 
+        case OT.MSG.CMD_SET_PAGE_ENABLED:
+          setPageEnabled(Boolean(msg.enabled), { notify: Boolean(msg.notify) });
+          return { ok: true, pageEnabled: isPageEnabled() };
+
         case OT.MSG.CMD_TRANSLATE_ALL:
+          if (!isPageEnabled()) setPageEnabled(true);
           translateAllOnPage();
-          return { ok: true };
+          return { ok: true, pageEnabled: true };
 
         case OT.MSG.CMD_STOP_BATCH:
           batchCancelled = true;
           return { ok: true };
 
         case OT.MSG.CMD_START_CROP:
+          if (!isPageEnabled()) setPageEnabled(true);
           OT.startCropTool(async () => (settings || (await loadCurrentSettings())));
-          return { ok: true };
+          return { ok: true, pageEnabled: true };
 
         case OT.MSG.CMD_TOGGLE_OVERLAYS:
           return { ok: true, overlaysVisible: toggleAllOverlays() };
@@ -901,6 +969,7 @@
           return { ok: true };
 
         case OT.MSG.CMD_TRANSLATE_SRC: {
+          if (!isPageEnabled()) setPageEnabled(true);
           const imgs = Array.from(document.querySelectorAll('img'));
           const match = imgs.find((i) => i.currentSrc === msg.srcUrl || i.src === msg.srcUrl);
           if (match) {
@@ -922,6 +991,7 @@
           return {
             ok: true,
             hostname: location.hostname,
+            pageEnabled: isPageEnabled(),
             eligibleCount,
             translatedCount,
             translatingCount,

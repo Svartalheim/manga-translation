@@ -143,6 +143,61 @@ export function dataUrlToBlob(dataUrl) {
   return new Blob([bytes], { type: mime });
 }
 
+async function cropAnchorFromDataUrl(imageDataUrl, bbox) {
+  if (
+    typeof OffscreenCanvas !== 'function' ||
+    typeof createImageBitmap !== 'function' ||
+    typeof Blob !== 'function' ||
+    !imageDataUrl?.startsWith('data:image/') ||
+    !Array.isArray(bbox) ||
+    bbox.length !== 4
+  ) {
+    return null;
+  }
+
+  let bmp = null;
+  try {
+    const blob = dataUrlToBlob(imageDataUrl);
+    bmp = await createImageBitmap(blob);
+    const [ymin, xmin, ymax, xmax] = bbox;
+    const pad = Math.max(10, Math.round(Math.min(bmp.width, bmp.height) * 0.015));
+    const sx = Math.max(0, Math.floor((xmin / 1000) * bmp.width) - pad);
+    const sy = Math.max(0, Math.floor((ymin / 1000) * bmp.height) - pad);
+    const ex = Math.min(bmp.width, Math.ceil((xmax / 1000) * bmp.width) + pad);
+    const ey = Math.min(bmp.height, Math.ceil((ymax / 1000) * bmp.height) + pad);
+    const cw = ex - sx;
+    const ch = ey - sy;
+    if (cw < 16 || ch < 16) {
+      bmp.close();
+      return null;
+    }
+
+    const maxCropDim = Math.max(cw, ch);
+    const scale = maxCropDim < 180 ? Math.min(2, 220 / maxCropDim) : 1;
+    const outW = Math.max(16, Math.round(cw * scale));
+    const outH = Math.max(16, Math.round(ch * scale));
+
+    const canvas = new OffscreenCanvas(outW, outH);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, outW, outH);
+    ctx.drawImage(bmp, sx, sy, cw, ch, 0, 0, outW, outH);
+    bmp.close();
+    bmp = null;
+
+    const outBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.90 });
+    const buf = await outBlob.arrayBuffer();
+    return `data:image/jpeg;base64,${arrayBufferToBase64(buf)}`;
+  } catch {
+    if (bmp && typeof bmp.close === 'function') {
+      try {
+        bmp.close();
+      } catch {}
+    }
+    return null;
+  }
+}
+
 function formatHttpError(status, bodyText, baseUrl) {
   let detail = bodyText?.slice(0, 260) || '';
   try {
@@ -895,73 +950,186 @@ export async function translateImageSlice({
       translateSfx: settings.translateSfx !== false
     });
 
-    // Automatic missed-bubble recovery: if 1..3 high-confidence pre-detected bubbles were skipped
-    // (or lost to a malformed JSON line), run ONE fast targeted check for ONLY those badge IDs!
+    // Automatic missed-bubble recovery: if 1..6 high-confidence pre-detected bubbles were skipped
+    // (or lost to a malformed JSON line), run tight per-bubble crops in Chrome MV3 (falling back
+    // to a targeted batch pass when OffscreenCanvas/createImageBitmap cropping is unavailable).
     const missingAnchors = findMissingHighConfAnchors(regions, anchors);
-    if (missingAnchors.length >= 1 && missingAnchors.length <= 3) {
+    if (missingAnchors.length >= 1 && missingAnchors.length <= 6) {
       try {
         const targetLang = settings.targetLang || 'English';
-        const missingList = missingAnchors
-          .map((a) => `Badge [${a.id}] (bbox ${JSON.stringify(a.bbox)})`)
-          .join(', ');
-        const recoverSystem = [
-          'You are OmniTorii, a manga translator completing a missed-bubble check.',
-          `Target language: ${targetLang}.`,
-          'Look ONLY at the specified red-numbered bubble badge(s) on the image.',
-          'For each listed badge that contains readable foreign text, return its translation with its exact "anchorId" and "bbox".',
-          'If a listed badge is NOT a speech/narration bubble (e.g. a window or empty artwork), omit it.',
-          'Output ONLY valid JSON: {"regions": [{"anchorId": 5, "bbox": [ymin, xmin, ymax, xmax], "original": "...", "translation": "...", "type": "speech", "alignment": "center", "textColor": "#111111", "bgColor": "#ffffff", "bold": false, "rotation": 0}]}'
-        ].join('\n');
-        const recoverUser = `Translate ONLY the text inside: ${missingList}. Return strict JSON.`;
+        const translateSfx = settings.translateSfx !== false;
+        const crops = await Promise.all(
+          missingAnchors.map(async (anchor) => ({
+            anchor,
+            cropUrl: await cropAnchorFromDataUrl(imageDataUrl, anchor.bbox)
+          }))
+        );
+        const croppedItems = crops.filter((c) => Boolean(c.cropUrl));
 
-        let recRes;
-        if (useGemini) {
-          recRes = await callGeminiGenerateContent(profile, {
-            model: profile.visionModel || 'gemini-2.5-flash',
-            systemInstruction: recoverSystem,
-            parts: [
-              { text: recoverUser },
-              { inlineData: dataUrlToInlineData(visionImageUrl) }
-            ],
-            jsonMode: true,
-            temperature: 0,
-            maxTokens: 1024,
-            fetchImpl
-          });
-        } else {
-          const recPayload = {
-            model: profile.visionModel || 'auto',
-            temperature: 0,
-            max_tokens: 1024,
-            messages: [
-              { role: 'system', content: recoverSystem },
-              {
-                role: 'user',
-                content: [
-                  { type: 'text', text: recoverUser },
-                  { type: 'image_url', image_url: { url: visionImageUrl, detail: 'high' } }
-                ]
+        if (croppedItems.length > 0) {
+          const cropSystem = [
+            'You are OmniTorii, an expert manga translator reading ONE tightly cropped speech bubble or caption box.',
+            `Target language: ${targetLang}.`,
+            'Transcribe and translate ALL readable foreign text inside this single cropped bubble/box cleanly into natural target-language dialogue.',
+            'Group multiple columns inside this single bubble/box into ONE entry.',
+            'If the crop contains NO readable text (only empty artwork, a face, or blank space), return {"regions": []}.',
+            'Output ONLY valid JSON: {"regions": [{"bbox": [0, 0, 1000, 1000], "original": "...", "translation": "...", "type": "speech", "alignment": "center", "textColor": "#111111", "bgColor": "#ffffff", "bold": false, "rotation": 0}]}'
+          ].join('\n');
+          const cropUser = `Translate all readable text inside this cropped bubble into ${targetLang}. Return strict JSON.`;
+
+          const perBubbleResults = await Promise.all(
+            croppedItems.map(async ({ anchor, cropUrl }) => {
+              try {
+                let recRes;
+                if (useGemini) {
+                  recRes = await callGeminiGenerateContent(profile, {
+                    model: profile.visionModel || 'gemini-2.5-flash',
+                    systemInstruction: cropSystem,
+                    parts: [
+                      { text: cropUser },
+                      { inlineData: dataUrlToInlineData(cropUrl) }
+                    ],
+                    jsonMode: true,
+                    temperature: 0,
+                    maxTokens: 512,
+                    fetchImpl
+                  });
+                } else {
+                  const recPayload = {
+                    model: profile.visionModel || 'auto',
+                    temperature: 0,
+                    max_tokens: 512,
+                    messages: [
+                      { role: 'system', content: cropSystem },
+                      {
+                        role: 'user',
+                        content: [
+                          { type: 'text', text: cropUser },
+                          { type: 'image_url', image_url: { url: cropUrl, detail: 'high' } }
+                        ]
+                      }
+                    ]
+                  };
+                  if (profile.useJsonResponseFormat) {
+                    recPayload.response_format = { type: 'json_object' };
+                  }
+                  recRes = await callChatCompletions(profile, recPayload, { retries: 0, fetchImpl });
+                }
+
+                const cropParsed = parseRegionsResponse(recRes.content, {
+                  imageWidth: 1000,
+                  imageHeight: 1000,
+                  requireTranslation: true
+                }).map((r) => (!translateSfx && r.type === 'sfx' ? { ...r, type: 'speech' } : r));
+
+                if (cropParsed.length === 0) return null;
+
+                let merged = cropParsed[0];
+                if (cropParsed.length > 1) {
+                  const ordered = [...cropParsed].sort((a, b) => {
+                    const dy = a.bbox[0] - b.bbox[0];
+                    if (Math.abs(dy) > 45) return dy;
+                    return b.bbox[1] - a.bbox[1];
+                  });
+                  const combinedOrig = [];
+                  const combinedTr = [];
+                  for (const p of ordered) {
+                    const o = String(p.original || '').trim();
+                    const t = String(p.translation || '').trim();
+                    if (o && !combinedOrig.includes(o)) combinedOrig.push(o);
+                    if (t && !combinedTr.some((x) => x.toLowerCase() === t.toLowerCase())) {
+                      combinedTr.push(t);
+                    }
+                  }
+                  merged = {
+                    ...ordered[0],
+                    original: combinedOrig.join(' ').trim(),
+                    translation: combinedTr.join(' ').trim(),
+                    bold: ordered.some((p) => Boolean(p.bold))
+                  };
+                }
+
+                return {
+                  ...merged,
+                  anchorId: anchor.id,
+                  bbox: [...anchor.bbox]
+                };
+              } catch {
+                return null;
               }
-            ]
-          };
-          if (profile.useJsonResponseFormat) {
-            recPayload.response_format = { type: 'json_object' };
+            })
+          );
+
+          const recovered = perBubbleResults.filter(Boolean);
+          if (recovered.length > 0) {
+            regions = resolveAnchorsAndDeoverlap([...regions, ...recovered], {
+              anchors,
+              translateSfx
+            });
           }
-          recRes = await callChatCompletions(profile, recPayload, { retries: 0, fetchImpl });
-        }
+        } else {
+          const missingList = missingAnchors
+            .map((a) => `Badge [${a.id}] (bbox ${JSON.stringify(a.bbox)})`)
+            .join(', ');
+          const recoverSystem = [
+            'You are OmniTorii, a manga translator completing a missed-bubble check.',
+            `Target language: ${targetLang}.`,
+            'Look ONLY at the specified red-numbered bubble badge(s) on the image.',
+            'For each listed badge that contains readable foreign text, return its translation with its exact "anchorId" and "bbox".',
+            'If a listed badge is NOT a speech/narration bubble (e.g. a window or empty artwork), omit it.',
+            'Output ONLY valid JSON: {"regions": [{"anchorId": 5, "bbox": [ymin, xmin, ymax, xmax], "original": "...", "translation": "...", "type": "speech", "alignment": "center", "textColor": "#111111", "bgColor": "#ffffff", "bold": false, "rotation": 0}]}'
+          ].join('\n');
+          const recoverUser = `Translate ONLY the text inside: ${missingList}. Return strict JSON.`;
 
-        const recovered = parseRegionsResponse(recRes.content, {
-          imageWidth,
-          imageHeight,
-          requireTranslation: true,
-          anchors: missingAnchors
-        }).filter((r) => r.anchorId != null);
+          let recRes;
+          if (useGemini) {
+            recRes = await callGeminiGenerateContent(profile, {
+              model: profile.visionModel || 'gemini-2.5-flash',
+              systemInstruction: recoverSystem,
+              parts: [
+                { text: recoverUser },
+                { inlineData: dataUrlToInlineData(visionImageUrl) }
+              ],
+              jsonMode: true,
+              temperature: 0,
+              maxTokens: 1024,
+              fetchImpl
+            });
+          } else {
+            const recPayload = {
+              model: profile.visionModel || 'auto',
+              temperature: 0,
+              max_tokens: 1024,
+              messages: [
+                { role: 'system', content: recoverSystem },
+                {
+                  role: 'user',
+                  content: [
+                    { type: 'text', text: recoverUser },
+                    { type: 'image_url', image_url: { url: visionImageUrl, detail: 'high' } }
+                  ]
+                }
+              ]
+            };
+            if (profile.useJsonResponseFormat) {
+              recPayload.response_format = { type: 'json_object' };
+            }
+            recRes = await callChatCompletions(profile, recPayload, { retries: 0, fetchImpl });
+          }
 
-        if (recovered.length > 0) {
-          regions = resolveAnchorsAndDeoverlap([...regions, ...recovered], {
-            anchors,
-            translateSfx: settings.translateSfx !== false
-          });
+          const recovered = parseRegionsResponse(recRes.content, {
+            imageWidth,
+            imageHeight,
+            requireTranslation: true,
+            anchors: missingAnchors
+          }).filter((r) => r.anchorId != null);
+
+          if (recovered.length > 0) {
+            regions = resolveAnchorsAndDeoverlap([...regions, ...recovered], {
+              anchors,
+              translateSfx
+            });
+          }
         }
       } catch {
         // Non-fatal: keep all regions already translated in Pass 1

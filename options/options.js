@@ -204,11 +204,13 @@ function renderAllFields() {
   $('opt-min-h').value = settings.minImageHeight ?? 180;
   $('opt-max-dim').value = settings.maxImageDimension ?? 1440;
   $('opt-quality').value = settings.imageQuality ?? 0.88;
+  $('opt-use-onnx').checked = settings.useOnnxDetector !== false;
   $('opt-slice-tall').checked = settings.sliceTallImages !== false;
   $('opt-tall-ratio').value = settings.tallAspectRatio ?? 2.2;
   $('opt-slice-h').value = settings.sliceMaxHeight ?? 1600;
   $('opt-slice-overlap').value = settings.sliceOverlap ?? 180;
 
+  $('opt-enabled-domains').value = (settings.enabledDomains || []).join('\n');
   $('opt-auto-domains').value = (settings.autoTranslateDomains || []).join('\n');
   $('opt-disabled-domains').value = (settings.disabledDomains || []).join('\n');
 }
@@ -433,6 +435,7 @@ function bindEvents() {
   $('opt-min-h').addEventListener('change', (e) => { settings.minImageHeight = Number(e.target.value); scheduleSave(); });
   $('opt-max-dim').addEventListener('change', (e) => { settings.maxImageDimension = Number(e.target.value); scheduleSave(); });
   $('opt-quality').addEventListener('change', (e) => { settings.imageQuality = Number(e.target.value); scheduleSave(); });
+  $('opt-use-onnx').addEventListener('change', (e) => { settings.useOnnxDetector = e.target.checked; scheduleSave(); });
   $('opt-slice-tall').addEventListener('change', (e) => { settings.sliceTallImages = e.target.checked; scheduleSave(); });
   $('opt-tall-ratio').addEventListener('change', (e) => { settings.tallAspectRatio = Number(e.target.value); scheduleSave(); });
   $('opt-slice-h').addEventListener('change', (e) => { settings.sliceMaxHeight = Number(e.target.value); scheduleSave(); });
@@ -445,6 +448,10 @@ function bindEvents() {
       .map((s) => s.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, ''))
       .filter(Boolean);
 
+  $('opt-enabled-domains').addEventListener('change', (e) => {
+    settings.enabledDomains = parseLines(e.target.value);
+    scheduleSave();
+  });
   $('opt-auto-domains').addEventListener('change', (e) => {
     settings.autoTranslateDomains = parseLines(e.target.value);
     scheduleSave();

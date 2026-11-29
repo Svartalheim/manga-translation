@@ -84,6 +84,9 @@ export function normalizeSettings(raw = {}) {
         .filter((g) => g && typeof g.source === 'string' && g.source.trim())
         .map((g) => ({ source: g.source.trim(), target: String(g.target || '').trim() }))
     : [];
+  merged.enabledDomains = Array.isArray(raw.enabledDomains)
+    ? [...new Set(raw.enabledDomains.map((d) => String(d).trim().toLowerCase()).filter(Boolean))]
+    : [];
   merged.autoTranslateDomains = Array.isArray(raw.autoTranslateDomains)
     ? [...new Set(raw.autoTranslateDomains.map((d) => String(d).trim().toLowerCase()).filter(Boolean))]
     : [];
@@ -91,6 +94,7 @@ export function normalizeSettings(raw = {}) {
     ? [...new Set(raw.disabledDomains.map((d) => String(d).trim().toLowerCase()).filter(Boolean))]
     : [];
 
+  merged.useOnnxDetector = raw.useOnnxDetector !== false;
   merged.minImageWidth = Math.max(32, Number(merged.minImageWidth) || 180);
   merged.minImageHeight = Math.max(32, Number(merged.minImageHeight) || 180);
   merged.maxConcurrency = Math.min(6, Math.max(1, Number(merged.maxConcurrency) || 2));

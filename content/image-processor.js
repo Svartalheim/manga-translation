@@ -233,19 +233,18 @@
       const dataUrl = canvas.toDataURL('image/jpeg', quality);
 
       // Deterministic Set-of-Mark (SoM) bubble pre-detection for Vision Overlay mode:
-      // Draws subtle numbered corner badges [1], [2], ... on a separate annotated copy so even fast
-      // lightweight Vision LLMs never skip a bubble or hallucinate drifted coordinates!
+      // Skipped when local ONNX neural detection is enabled (handled in MV3 offscreen document).
       let anchors = [];
       let annotatedDataUrl = null;
-      if (OT.detectPageBubbles && outW >= 120 && outH >= 120) {
+      if (settings.useOnnxDetector === false && OT.detectPageBubbles && outW >= 120 && outH >= 120) {
         try {
           const imgData = ctx.getImageData(0, 0, outW, outH);
           const detected = OT.detectPageBubbles(imgData.data, outW, outH);
           if (detected.length > 0) {
             anchors = detected.map((d) => ({ id: d.id, bbox: d.bbox, highConf: Boolean(d.highConf) }));
-            const badgeSize = Math.max(18, Math.min(28, Math.round(Math.min(outW, outH) * 0.028)));
+            const badgeSize = Math.max(22, Math.min(34, Math.round(Math.min(outW, outH) * 0.034)));
             ctx.save();
-            ctx.font = `700 ${Math.round(badgeSize * 0.68)}px sans-serif`;
+            ctx.font = `700 ${Math.round(badgeSize * 0.72)}px sans-serif`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
 
@@ -253,15 +252,15 @@
               const { x, y, w, h } = b.px;
               // Crisp thin outline around the detected bubble
               ctx.strokeStyle = 'rgba(220, 38, 38, 0.72)';
-              ctx.lineWidth = Math.max(1.5, Math.round(badgeSize * 0.09));
+              ctx.lineWidth = Math.max(2, Math.round(badgeSize * 0.09));
               ctx.strokeRect(x, y, w, h);
 
-              // Numbered badge pinned to the outer top-left border corner (keeps center text 100% unobstructed)
+              // Numbered badge pinned to the inside top-left border corner so it won't spill left onto neighboring bubbles
               const label = String(b.id);
               const bw = Math.max(badgeSize, Math.ceil(ctx.measureText(label).width + badgeSize * 0.55));
               const bh = badgeSize;
-              const bx = OT.clamp(x - Math.round(bw * 0.25), 2, Math.max(2, outW - bw - 2));
-              const by = OT.clamp(y - Math.round(bh * 0.35), 2, Math.max(2, outH - bh - 2));
+              const bx = OT.clamp(x + 2, 2, Math.max(2, outW - bw - 2));
+              const by = OT.clamp(y - Math.round(bh * 0.45), 2, Math.max(2, outH - bh - 2));
 
               ctx.fillStyle = '#dc2626';
               drawRoundedRectPath(ctx, bx, by, bw, bh, 5);
@@ -969,6 +968,7 @@
         regionGeom.map((g) => ({
           box: g.sBox,
           type: g.region.type,
+          anchored: g.region.anchorId != null,
           customBgColor: g.region.customBgColor,
           maskStyle: g.region.maskStyle
         })),
@@ -1226,6 +1226,62 @@
         ctx.strokeRect(x, y, w, h);
         ctx.restore();
       }
+    }
+  };
+
+  /**
+   * Filters out unanchored non-UI regions whose image area lacks visible text strokes
+   * (e.g., hallucinations placed over uniform hair or empty panel artwork).
+   */
+  OT.filterEmptyHallucinatedRegions = function filterEmptyHallucinatedRegions(sourceInfo, regions) {
+    if (
+      !sourceInfo?.image ||
+      !Array.isArray(regions) ||
+      regions.length === 0 ||
+      !OT.regionHasVisibleTextStrokes
+    ) {
+      return regions;
+    }
+
+    const hasCandidate = regions.some(
+      (r) => r && r.anchorId == null && !r.userEdited && r.type !== 'ui' && Array.isArray(r.bbox)
+    );
+    if (!hasCandidate) {
+      return regions;
+    }
+
+    try {
+      const fullW = sourceInfo.fullWidth || sourceInfo.image.naturalWidth || sourceInfo.image.width || 0;
+      const fullH = sourceInfo.fullHeight || sourceInfo.image.naturalHeight || sourceInfo.image.height || 0;
+      if (fullW < 16 || fullH < 16) return regions;
+
+      const sampleScale = Math.min(1, 1100 / Math.max(fullW, fullH));
+      const sw = Math.max(16, Math.round(fullW * sampleScale));
+      const sh = Math.max(16, Math.round(fullH * sampleScale));
+      const sc = document.createElement('canvas');
+      sc.width = sw;
+      sc.height = sh;
+      const sctx = sc.getContext('2d', { willReadFrequently: true });
+      sctx.drawImage(sourceInfo.image, 0, 0, sw, sh);
+      const data = sctx.getImageData(0, 0, sw, sh).data;
+
+      const filtered = regions.filter((r) => {
+        if (!r || r.anchorId != null || r.userEdited || r.type === 'ui' || !Array.isArray(r.bbox)) {
+          return true;
+        }
+        const [ymin, xmin, ymax, xmax] = r.bbox;
+        const pxBox = {
+          x: (xmin / 1000) * sw,
+          y: (ymin / 1000) * sh,
+          w: Math.max(1, ((xmax - xmin) / 1000) * sw),
+          h: Math.max(1, ((ymax - ymin) / 1000) * sh)
+        };
+        return OT.regionHasVisibleTextStrokes(data, sw, sh, pxBox);
+      });
+
+      return filtered.map((r, i) => ({ ...r, id: i + 1 }));
+    } catch {
+      return regions;
     }
   };
 

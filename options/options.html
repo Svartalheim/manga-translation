@@ -349,6 +349,11 @@
           </div>
 
           <label class="inline-check">
+            <input type="checkbox" id="opt-use-onnx" />
+            <span>Use local neural ONNX bubble detector (RT-DETR INT8 in Chrome WASM — auto-falls back if disabled)</span>
+          </label>
+
+          <label class="inline-check">
             <input type="checkbox" id="opt-slice-tall" />
             <span>Automatically slice tall webtoon / manhwa strips with overlap deduplication</span>
           </label>
@@ -380,14 +385,18 @@
         </div>
 
         <div class="card">
+          <div class="field" style="margin-bottom: 14px;">
+            <label for="opt-enabled-domains">Enabled Sites / Domains (one per line — sites are OFF by default until enabled)</label>
+            <textarea id="opt-enabled-domains" rows="5" placeholder="mangadex.org&#10;comic.naver.com&#10;rawkuma.com"></textarea>
+          </div>
           <div class="grid-2">
             <div class="field">
               <label for="opt-auto-domains">Always Auto-Translate Domains (one per line)</label>
-              <textarea id="opt-auto-domains" rows="6" placeholder="mangadex.org&#10;comic.naver.com&#10;rawkuma.com"></textarea>
+              <textarea id="opt-auto-domains" rows="5" placeholder="mangadex.org&#10;comic.naver.com&#10;rawkuma.com"></textarea>
             </div>
             <div class="field">
-              <label for="opt-disabled-domains">Disabled Domains (no hover button / auto-translate)</label>
-              <textarea id="opt-disabled-domains" rows="6" placeholder="docs.google.com&#10;figma.com"></textarea>
+              <label for="opt-disabled-domains">Force-Disabled Domains (overrides subdomains)</label>
+              <textarea id="opt-disabled-domains" rows="5" placeholder="docs.google.com&#10;figma.com"></textarea>
             </div>
           </div>
         </div>

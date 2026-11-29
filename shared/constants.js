@@ -91,6 +91,7 @@ export const DEFAULT_SETTINGS = {
   glossary: [], // [{ source: string, target: string }]
 
   // Behavior & detection
+  useOnnxDetector: true,
   showHoverButton: true,
   autoTranslate: false,
   minImageWidth: 180,
@@ -115,7 +116,8 @@ export const DEFAULT_SETTINGS = {
   uppercaseSpeech: true,
   boldSpeech: false,
 
-  // Domain rules
+  // Domain rules (pages are OFF by default unless toggled on via "Enable on this page" or listed below)
+  enabledDomains: [],
   autoTranslateDomains: [],
   disabledDomains: []
 };
@@ -235,6 +237,7 @@ export const MSG = {
   CLEAR_TAB_CONTEXT: 'OMNITORII_CLEAR_TAB_CONTEXT',
   GET_LOGS: 'OMNITORII_GET_LOGS',
   CLEAR_LOGS: 'OMNITORII_CLEAR_LOGS',
+  OFFSCREEN_DETECT_BUBBLES: 'OMNITORII_OFFSCREEN_DETECT_BUBBLES',
 
   // Background/Popup -> Content
   CMD_TRANSLATE_ALL: 'OMNITORII_CMD_TRANSLATE_ALL',
@@ -245,5 +248,6 @@ export const MSG = {
   CMD_DOWNLOAD_ZIP: 'OMNITORII_CMD_DOWNLOAD_ZIP',
   CMD_TRANSLATE_SRC: 'OMNITORII_CMD_TRANSLATE_SRC',
   CMD_GET_PAGE_STATUS: 'OMNITORII_CMD_GET_PAGE_STATUS',
+  CMD_SET_PAGE_ENABLED: 'OMNITORII_CMD_SET_PAGE_ENABLED',
   SETTINGS_UPDATED: 'OMNITORII_SETTINGS_UPDATED'
 };

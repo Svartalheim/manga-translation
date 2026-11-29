@@ -168,12 +168,62 @@ function getCacheKey(imageKey, settings, profile, renderMode) {
     profile.useTwoStage ? profile.translationModel : '',
     renderMode === 'ai-redraw' ? profile.imageEditModel : '',
     renderMode === 'ai-redraw' ? (profile.guidedRedraw ? 'g1' : 'g0') : '',
+    settings.useOnnxDetector !== false ? 'onnx1' : 'onnx0',
     settings.sourceLang,
     settings.targetLang,
     settings.translationStyle,
     settings.translateSfx ? 'sfx1' : 'sfx0',
     settings.keepHonorifics ? 'hon1' : 'hon0'
   ].join('|');
+}
+
+let creatingOffscreenPromise = null;
+
+async function ensureOffscreenDocument() {
+  const offscreenUrl = chrome.runtime.getURL('offscreen/onnx-detector.html');
+  if (typeof chrome.runtime.getContexts === 'function') {
+    const existing = await chrome.runtime.getContexts({
+      contextTypes: ['OFFSCREEN_DOCUMENT'],
+      documentUrls: [offscreenUrl]
+    });
+    if (existing.length > 0) return;
+  } else if (typeof clients?.matchAll === 'function') {
+    const matched = await clients.matchAll();
+    if (matched.some((c) => c.url === offscreenUrl)) return;
+  }
+
+  if (creatingOffscreenPromise) {
+    await creatingOffscreenPromise;
+    return;
+  }
+
+  creatingOffscreenPromise = chrome.offscreen.createDocument({
+    url: 'offscreen/onnx-detector.html',
+    reasons: ['WORKERS'],
+    justification: 'Run local ONNX Runtime WebAssembly manga speech bubble and text detection'
+  });
+
+  try {
+    await creatingOffscreenPromise;
+  } finally {
+    creatingOffscreenPromise = null;
+  }
+}
+
+async function detectSliceWithOnnx(imageDataUrl, quality = 0.88) {
+  if (!chrome.offscreen || !imageDataUrl) return null;
+  try {
+    await ensureOffscreenDocument();
+    const res = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: MSG.OFFSCREEN_DETECT_BUBBLES,
+      imageDataUrl,
+      quality
+    });
+    return res?.ok ? res : null;
+  } catch {
+    return null;
+  }
 }
 
 function setCacheEntry(key, value) {
@@ -349,13 +399,26 @@ async function handleTranslateImage(message, sender) {
       return { ok: true, ...payload };
     }
 
+    let usedOnnx = false;
     const sliceResults = await runWithConcurrency(slices, sliceConcurrency, async (slice, idx) => {
+      let anchors = Array.isArray(slice.anchors) ? slice.anchors : [];
+      let annotatedDataUrl = slice.annotatedDataUrl || null;
+
+      if (settings.useOnnxDetector !== false) {
+        const onnxRes = await detectSliceWithOnnx(slice.dataUrl, settings.imageQuality || 0.88);
+        if (onnxRes?.ok) {
+          anchors = Array.isArray(onnxRes.anchors) ? onnxRes.anchors : [];
+          annotatedDataUrl = onnxRes.annotatedDataUrl || null;
+          usedOnnx = true;
+        }
+      }
+
       const res = await translateImageSlice({
         profile,
         settings,
         imageDataUrl: slice.dataUrl,
-        annotatedDataUrl: slice.annotatedDataUrl || null,
-        anchors: Array.isArray(slice.anchors) ? slice.anchors : [],
+        annotatedDataUrl,
+        anchors,
         imageWidth: slice.width,
         imageHeight: slice.height,
         sliceIndex: idx,
@@ -383,6 +446,7 @@ async function handleTranslateImage(message, sender) {
 
     const modelUsed = sliceResults[0]?.modelUsed || profile.visionModel;
     const mode = sliceResults[0]?.mode || 'single-pass';
+    const detectorUsed = usedOnnx ? 'onnx' : 'heuristic';
     const latencyMs = Date.now() - started;
 
     if (tabId && settings.useContextMemory) {
@@ -394,6 +458,7 @@ async function handleTranslateImage(message, sender) {
       regions: finalRegions,
       modelUsed,
       mode,
+      detectorUsed,
       sliceCount: slices.length,
       latencyMs,
       cached: false
@@ -450,6 +515,7 @@ async function broadcastSettingsUpdated(settings) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.target === 'offscreen') return false;
   (async () => {
     switch (message?.type) {
       case MSG.GET_SETTINGS: {

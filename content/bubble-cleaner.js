@@ -18,7 +18,16 @@
    * Ignores dark text strokes & bubble outlines so manga bubbles always sample crisp pure white
    * (or exact bubble fill color) with zero gray contamination.
    */
-  OT.estimateDominantBackground = function estimateDominantBackground(rgba, imgW, imgH, x, y, w, h) {
+  OT.estimateDominantBackground = function estimateDominantBackground(
+    rgba,
+    imgW,
+    imgH,
+    x,
+    y,
+    w,
+    h,
+    options = {}
+  ) {
     const buckets = new Map();
     const samples = [];
 
@@ -35,24 +44,43 @@
       samples.push([r, g, b, weight]);
     };
 
-    const ring = clamp(Math.round(Math.min(w, h) * 0.06), 2, 8);
-    const stepX = Math.max(1, Math.floor(w / 28));
-    const stepY = Math.max(1, Math.floor(h / 28));
+    if (options.interiorOnly) {
+      // Sample strictly inside the box's inscribed ellipse so outer dark panel walls
+      // adjacent to an ONNX outer bubble bbox NEVER contaminate bubble fill estimation.
+      const cx = x + w * 0.5;
+      const cy = y + h * 0.5;
+      const rx = Math.max(1, w * 0.5);
+      const ry = Math.max(1, h * 0.5);
+      const grid = 14;
+      for (let gy = 1; gy < grid; gy++) {
+        for (let gx = 1; gx < grid; gx++) {
+          const px = x + (w * gx) / grid;
+          const py = y + (h * gy) / grid;
+          const d2 = ((px - cx) / rx) ** 2 + ((py - cy) / ry) ** 2;
+          if (d2 > 0.85) continue;
+          addPixel(px, py, d2 <= 0.45 ? 2.0 : 1.0);
+        }
+      }
+    } else {
+      const ring = clamp(Math.round(Math.min(w, h) * 0.06), 2, 8);
+      const stepX = Math.max(1, Math.floor(w / 28));
+      const stepY = Math.max(1, Math.floor(h / 28));
 
-    for (let px = x; px <= x + w; px += stepX) {
-      addPixel(px, y - ring, 1.5);
-      addPixel(px, y + h + ring, 1.5);
-    }
-    for (let py = y; py <= y + h; py += stepY) {
-      addPixel(x - ring, py, 1.5);
-      addPixel(x + w + ring, py, 1.5);
-    }
+      for (let px = x; px <= x + w; px += stepX) {
+        addPixel(px, y - ring, 1.5);
+        addPixel(px, y + h + ring, 1.5);
+      }
+      for (let py = y; py <= y + h; py += stepY) {
+        addPixel(x - ring, py, 1.5);
+        addPixel(x + w + ring, py, 1.5);
+      }
 
-    const gridCols = 10;
-    const gridRows = 10;
-    for (let gy = 1; gy < gridRows; gy++) {
-      for (let gx = 1; gx < gridCols; gx++) {
-        addPixel(x + (w * gx) / gridCols, y + (h * gy) / gridRows, 1.5);
+      const gridCols = 10;
+      const gridRows = 10;
+      for (let gy = 1; gy < gridRows; gy++) {
+        for (let gx = 1; gx < gridCols; gx++) {
+          addPixel(x + (w * gx) / gridCols, y + (h * gy) / gridRows, 1.5);
+        }
       }
     }
 
@@ -462,7 +490,7 @@
    * double bubbles and 3-box stepped ornate narration clusters are never clipped by a tiny window,
    * while unbordered open backgrounds abort cleanly in <5ms.
    */
-  function floodFillClosedBubbleInternal(rgba, imgW, imgH, seedBoxes, bg) {
+  function floodFillClosedBubbleInternal(rgba, imgW, imgH, seedBoxes, bg, options = {}) {
     const imgTotal = imgW * imgH;
     if (imgW < 12 || imgH < 12 || imgTotal > 2500000) return null;
 
@@ -516,21 +544,41 @@
     const findInteriorSeed = (b) => {
       const cx = clamp(Math.round(b.x + b.w * 0.5), 1, imgW - 2);
       const cy = clamp(Math.round(b.y + b.h * 0.5), 1, imgH - 2);
-      const maxRx = Math.max(4, Math.round(b.w * 0.48));
-      const maxRy = Math.max(4, Math.round(b.h * 0.48));
+      const maxRx = Math.max(4, Math.round(b.w * 0.36));
+      const maxRy = Math.max(4, Math.round(b.h * 0.36));
 
-      // Check center first, then concentric rings outward (guaranteed strictly inside inscribed ellipse!)
-      const offsets = [[0, 0]];
-      for (let ring = 1; ring <= 8; ring++) {
+      // Check center first, then concentric rings outward (inner 36% first, then outer 45% inscribed ellipse)
+      const innerOffsets = [[0, 0]];
+      const outerOffsets = [];
+      for (let ring = 1; ring <= 10; ring++) {
         const frac = ring / 8;
         const rx = Math.round(maxRx * frac);
         const ry = Math.round(maxRy * frac);
+        const dest = ring <= 8 ? innerOffsets : outerOffsets;
         for (let a = 0; a < 12; a++) {
           const ang = (a * Math.PI * 2) / 12;
-          offsets.push([Math.round(Math.cos(ang) * rx), Math.round(Math.sin(ang) * ry)]);
+          dest.push([Math.round(Math.cos(ang) * rx), Math.round(Math.sin(ang) * ry)]);
+        }
+      }
+      const offsets = innerOffsets.concat(outerOffsets);
+
+      // Pass 1: require a 5x5 bright patch (>= 21/25 pixels) so we jump past narrow trapped kanji loops
+      if (imgW >= 5 && imgH >= 5) {
+        for (const [ox, oy] of offsets) {
+          const gx = clamp(cx + ox, 2, imgW - 3);
+          const gy = clamp(cy + oy, 2, imgH - 3);
+          if (!isBgPixel(gx, gy)) continue;
+          let brightNbrs = 0;
+          for (let dy = -2; dy <= 2; dy++) {
+            for (let dx = -2; dx <= 2; dx++) {
+              if (isBgPixel(gx + dx, gy + dy)) brightNbrs++;
+            }
+          }
+          if (brightNbrs >= 21) return [gx, gy];
         }
       }
 
+      // Pass 2: fall back to a 3x3 bright patch for thin/tight speech bubbles
       for (const [ox, oy] of offsets) {
         const gx = clamp(cx + ox, 1, imgW - 2);
         const gy = clamp(cy + oy, 1, imgH - 2);
@@ -592,6 +640,12 @@
       (foundW > imgW * 0.85 && foundH > imgH * 0.80 && frameEdgesTouched >= 2);
 
     if (leakedOpenBg || filledCount < Math.max(80, spanW * spanH * 0.18)) {
+      return null;
+    }
+    if (
+      options.strictUnanchored &&
+      (filledCount > imgTotal * 0.26 || (foundW > imgW * 0.68 && foundH > imgH * 0.55))
+    ) {
       return null;
     }
 
@@ -658,6 +712,53 @@
       }
     }
     if (interiorArea < 80) return null;
+
+    let seedCovered = false;
+    for (const b of seedBoxes) {
+      const scx = Math.round(b.x + b.w * 0.5) - winX;
+      const scy = Math.round(b.y + b.h * 0.5) - winY;
+      if (scx >= 0 && scx < winW && scy >= 0 && scy < winH && safeCleanMask[scy * winW + scx]) {
+        seedCovered = true;
+        break;
+      }
+      const bx1 = clamp(Math.floor(b.x) - winX, 0, winW - 1);
+      const by1 = clamp(Math.floor(b.y) - winY, 0, winH - 1);
+      const bx2 = clamp(Math.ceil(b.x + b.w) - winX, bx1, winW - 1);
+      const by2 = clamp(Math.ceil(b.y + b.h) - winY, by1, winH - 1);
+      let hit = 0;
+      const bArea = Math.max(1, (bx2 - bx1 + 1) * (by2 - by1 + 1));
+      for (let ly = by1; ly <= by2; ly += 2) {
+        const rowOff = ly * winW;
+        for (let lx = bx1; lx <= bx2; lx += 2) {
+          if (safeCleanMask[rowOff + lx]) hit += 4;
+        }
+      }
+      if (hit >= bArea * 0.25) {
+        seedCovered = true;
+        break;
+      }
+    }
+    if (!seedCovered) return null;
+
+    if (options.strictUnanchored && bg.r >= 220 && bg.g >= 220 && bg.b >= 220) {
+      let darkInt = 0;
+      let grayInt = 0;
+      for (let ly = 0; ly < winH; ly++) {
+        const rowOff = ly * winW;
+        for (let lx = 0; lx < winW; lx++) {
+          const pos = rowOff + lx;
+          if (safeCleanMask[pos] && !bubbleBgMask[pos]) {
+            const gIdx = ((winY + ly) * imgW + (winX + lx)) * 4;
+            const lum = (rgba[gIdx] * 299 + rgba[gIdx + 1] * 587 + rgba[gIdx + 2] * 114) / 1000;
+            if (lum < 150) darkInt++;
+            else if (lum < 224) grayInt++;
+          }
+        }
+      }
+      if (darkInt > 0 && grayInt / darkInt > 0.90 && interiorArea / (foundW * foundH) < 0.85) {
+        return null;
+      }
+    }
 
     // Preserve 1px anti-aliased inner rim of black bubble outline & ornate box borders
     for (let ly = 1; ly < winH - 1; ly++) {
@@ -742,9 +843,36 @@
     const n = items.length;
     const layouts = new Array(n);
     const patches = [];
-    const dominants = items.map((it) =>
-      OT.estimateDominantBackground(rgba, imgW, imgH, it.box.x, it.box.y, it.box.w, it.box.h)
-    );
+    const outerDominants = new Array(n).fill(null);
+    const dominants = items.map((it, idx) => {
+      const innerDom = OT.estimateDominantBackground(
+        rgba,
+        imgW,
+        imgH,
+        it.box.x,
+        it.box.y,
+        it.box.w,
+        it.box.h,
+        { interiorOnly: it.type !== 'sfx' }
+      );
+      // Fallback for small synthetic boxes where heavy dark text dominates the interior ellipse
+      if (it.type !== 'sfx' && (innerDom.r + innerDom.g + innerDom.b) / 3 < 95) {
+        const outerDom = OT.estimateDominantBackground(
+          rgba,
+          imgW,
+          imgH,
+          it.box.x,
+          it.box.y,
+          it.box.w,
+          it.box.h
+        );
+        outerDominants[idx] = outerDom;
+        if (outerDom.r >= 220 && outerDom.g >= 220 && outerDom.b >= 220 && outerDom.dominance >= 0.45) {
+          return outerDom;
+        }
+      }
+      return innerDom;
+    });
 
     // Track which items have already been absorbed into a closed (single or conjoined) bubble
     const handled = new Uint8Array(n);
@@ -759,7 +887,8 @@
         continue;
       }
 
-      let bubble = floodFillClosedBubbleInternal(rgba, imgW, imgH, [item.box], dom);
+      const strictUnanchored = item.anchored === false && imgW >= 400 && imgH >= 400;
+      let bubble = floodFillClosedBubbleInternal(rgba, imgW, imgH, [item.box], dom, { strictUnanchored });
       if (!bubble) continue;
 
       // Check if any OTHER non-SFX regions also fall inside this exact same flood-filled bubble!
@@ -929,7 +1058,11 @@
       if (handled[i]) continue;
       const item = items[i];
       const mode = item.maskStyle || globalCleanMode || 'auto';
-      const dom = dominants[i];
+      const dom =
+        item.type !== 'sfx'
+          ? outerDominants[i] ||
+            OT.estimateDominantBackground(rgba, imgW, imgH, item.box.x, item.box.y, item.box.w, item.box.h)
+          : dominants[i];
 
       if ((mode === 'auto' && !item.customBgColor) || mode === 'inpaint') {
         const patch = OT.inpaintTextStrokesPatch(rgba, imgW, imgH, item.box, dom);
@@ -1071,6 +1204,24 @@
           }
         }
       }
+    }
+
+    let rawInnerCount = 0;
+    let keptInnerCount = 0;
+    for (let ly = innerY1; ly <= innerY2; ly++) {
+      const rowOff = ly * winW;
+      for (let lx = innerX1; lx <= innerX2; lx++) {
+        const p = rowOff + lx;
+        if (rawMask[p]) {
+          rawInnerCount++;
+          if (strokeMask[p]) keptInnerCount++;
+        }
+      }
+    }
+    // If < 25% of inner non-bg strokes survived edge-rejection (e.g. dense bold header text over solid bg),
+    // abort stroke-selective inpainting so image-processor falls back to a clean uniform bg fill.
+    if (bg.isUniform && bg.dominance >= 0.60 && rawInnerCount >= 60 && keptInnerCount < rawInnerCount * 0.25) {
+      return null;
     }
 
     // Fill small enclosed interior holes inside stroke rings (catches dark text cores surrounded by white
@@ -1246,6 +1397,276 @@
   };
 
   /**
+   * Pixel guard against solid-hair / uniform empty-background hallucinations:
+   * returns false when an unanchored region is nearly uniform and lacks sharp text strokes.
+   */
+  OT.regionHasVisibleTextStrokes = function regionHasVisibleTextStrokes(rgba, imgW, imgH, box) {
+    if (!rgba || !box || imgW < 8 || imgH < 8) return true;
+    const x1 = clamp(Math.floor(box.x), 0, imgW - 1);
+    const y1 = clamp(Math.floor(box.y), 0, imgH - 1);
+    const x2 = clamp(Math.ceil(box.x + box.w) - 1, x1, imgW - 1);
+    const y2 = clamp(Math.ceil(box.y + box.h) - 1, y1, imgH - 1);
+    const w = x2 - x1 + 1;
+    const h = y2 - y1 + 1;
+    if (w < 8 || h < 8) return true;
+
+    const padX = Math.min(Math.floor(w * 0.1), Math.max(0, Math.floor((w - 8) / 2)));
+    const padY = Math.min(Math.floor(h * 0.1), Math.max(0, Math.floor((h - 8) / 2)));
+    const ix1 = x1 + padX;
+    const ix2 = x2 - padX;
+    const iy1 = y1 + padY;
+    const iy2 = y2 - padY;
+
+    const hist = new Int32Array(16);
+    let corePixels = 0;
+    let sharpEdges = 0;
+
+    for (let y = iy1; y <= iy2; y++) {
+      for (let x = ix1; x <= ix2; x++) {
+        const i = (y * imgW + x) * 4;
+        const r = rgba[i];
+        const g = rgba[i + 1];
+        const b = rgba[i + 2];
+        const lum = (r * 299 + g * 587 + b * 114) / 1000;
+        hist[Math.min(15, lum >> 4)]++;
+        corePixels++;
+
+        if (x < ix2) {
+          const j = (y * imgW + x + 1) * 4;
+          const r2 = rgba[j];
+          const g2 = rgba[j + 1];
+          const b2 = rgba[j + 2];
+          const lum2 = (r2 * 299 + g2 * 587 + b2 * 114) / 1000;
+          if (
+            Math.abs(lum - lum2) >= 45 ||
+            Math.abs(r - r2) + Math.abs(g - g2) + Math.abs(b - b2) >= 130
+          ) {
+            sharpEdges++;
+          }
+        }
+        if (y < iy2) {
+          const j = ((y + 1) * imgW + x) * 4;
+          const r2 = rgba[j];
+          const g2 = rgba[j + 1];
+          const b2 = rgba[j + 2];
+          const lum2 = (r2 * 299 + g2 * 587 + b2 * 114) / 1000;
+          if (
+            Math.abs(lum - lum2) >= 45 ||
+            Math.abs(r - r2) + Math.abs(g - g2) + Math.abs(b - b2) >= 130
+          ) {
+            sharpEdges++;
+          }
+        }
+      }
+    }
+
+    if (corePixels === 0) return true;
+    let maxBucket = 0;
+    for (let b = 0; b < 16; b++) {
+      if (hist[b] > maxBucket) maxBucket = hist[b];
+    }
+    const domFrac = maxBucket / corePixels;
+    const edgeDensity = sharpEdges / corePixels;
+    return !(edgeDensity < 0.032 && domFrac >= 0.82);
+  };
+
+  /**
+   * Splits conjoined figure-8 double speech bubbles (pinched waist between 2 lobes) into two
+   * individual lobe anchors using a 2-pass Chamfer 3-4 distance transform + max-bottleneck BFS.
+   */
+  function tryFigure8Split(
+    outside,
+    holeMask,
+    winW,
+    winH,
+    winX,
+    winY,
+    w,
+    h,
+    scaleBackX,
+    scaleBackY,
+    resScale,
+    darkHolePixels,
+    glyphCount
+  ) {
+    const winTot = winW * winH;
+    const INF = 1e9;
+    const dist = new Int32Array(winTot);
+    for (let lp = 0; lp < winTot; lp++) {
+      dist[lp] = outside[lp] ? 0 : INF;
+    }
+
+    for (let ly = 1; ly < winH - 1; ly++) {
+      const off = ly * winW;
+      for (let lx = 1; lx < winW - 1; lx++) {
+        const lp = off + lx;
+        if (dist[lp] === 0) continue;
+        let d = dist[lp];
+        if (dist[lp - 1] + 3 < d) d = dist[lp - 1] + 3;
+        if (dist[lp - winW] + 3 < d) d = dist[lp - winW] + 3;
+        if (dist[lp - winW - 1] + 4 < d) d = dist[lp - winW - 1] + 4;
+        if (dist[lp - winW + 1] + 4 < d) d = dist[lp - winW + 1] + 4;
+        dist[lp] = d;
+      }
+    }
+
+    for (let ly = winH - 2; ly >= 1; ly--) {
+      const off = ly * winW;
+      for (let lx = winW - 2; lx >= 1; lx--) {
+        const lp = off + lx;
+        if (dist[lp] === 0) continue;
+        let d = dist[lp];
+        if (dist[lp + 1] + 3 < d) d = dist[lp + 1] + 3;
+        if (dist[lp + winW] + 3 < d) d = dist[lp + winW] + 3;
+        if (dist[lp + winW - 1] + 4 < d) d = dist[lp + winW - 1] + 4;
+        if (dist[lp + winW + 1] + 4 < d) d = dist[lp + winW + 1] + 4;
+        dist[lp] = d;
+      }
+    }
+
+    let p1 = -1;
+    let maxD1 = 0;
+    for (let lp = 0; lp < winTot; lp++) {
+      if (dist[lp] > maxD1 && dist[lp] < INF) {
+        maxD1 = dist[lp];
+        p1 = lp;
+      }
+    }
+    const r1 = maxD1 / 3;
+    if (p1 < 0 || r1 < 18 * resScale) return null;
+    const x1 = p1 % winW;
+    const y1 = (p1 / winW) | 0;
+
+    const candPeaks = [];
+    for (let ly = 2; ly < winH - 2; ly += 2) {
+      const off = ly * winW;
+      for (let lx = 2; lx < winW - 2; lx += 2) {
+        const lp = off + lx;
+        const r2 = dist[lp] / 3;
+        if (r2 < 16 * resScale) continue;
+        const sep = Math.hypot(lx - x1, ly - y1);
+        if (sep < (r1 + r2) * 0.85) continue;
+
+        const steps = Math.max(8, Math.ceil(sep / 2));
+        let minLineR = INF;
+        for (let s = 1; s < steps; s++) {
+          const t = s / steps;
+          const sx = Math.round(x1 + (lx - x1) * t);
+          const sy = Math.round(y1 + (ly - y1) * t);
+          const sr = dist[sy * winW + sx] / 3;
+          if (sr < minLineR) minLineR = sr;
+        }
+        const minPeak = Math.min(r1, r2);
+        if (minLineR <= minPeak * 0.62) {
+          candPeaks.push({
+            lp,
+            x: lx,
+            y: ly,
+            r2,
+            score: r2 * (1 - minLineR / minPeak)
+          });
+        }
+      }
+    }
+    if (candPeaks.length === 0) return null;
+    candPeaks.sort((a, b) => b.score - a.score);
+
+    const distinct = [];
+    for (const c of candPeaks) {
+      if (distinct.every((d) => Math.hypot(c.x - d.x, c.y - d.y) >= 24 * resScale)) {
+        distinct.push(c);
+        if (distinct.length >= 4) break;
+      }
+    }
+
+    const reach = new Uint8Array(winTot);
+    const bq = new Int32Array(winTot);
+    const minSubInk = Math.max(Math.round(24 * resScale * resScale), Math.round(darkHolePixels * 0.06));
+    const minDim = Math.round(28 * resScale);
+
+    for (const cand of distinct) {
+      const thresh = Math.round(Math.min(r1, cand.r2) * 0.68 * 3);
+      reach.fill(0);
+      let bqh = 0;
+      let bqt = 0;
+      let thickConnected = false;
+      reach[p1] = 1;
+      bq[bqt++] = p1;
+      while (bqh < bqt) {
+        const cp = bq[bqh++];
+        if (cp === cand.lp) {
+          thickConnected = true;
+          break;
+        }
+        const n0 = cp - 1;
+        const n1 = cp + 1;
+        const n2 = cp - winW;
+        const n3 = cp + winW;
+        if (n0 >= 0 && !reach[n0] && dist[n0] > thresh) { reach[n0] = 1; bq[bqt++] = n0; }
+        if (n1 < winTot && !reach[n1] && dist[n1] > thresh) { reach[n1] = 1; bq[bqt++] = n1; }
+        if (n2 >= 0 && !reach[n2] && dist[n2] > thresh) { reach[n2] = 1; bq[bqt++] = n2; }
+        if (n3 < winTot && !reach[n3] && dist[n3] > thresh) { reach[n3] = 1; bq[bqt++] = n3; }
+      }
+      if (thickConnected) continue;
+
+      let minY1 = winH, minX1 = winW, maxY1 = 0, maxX1 = 0, ink1 = 0;
+      let minY2 = winH, minX2 = winW, maxY2 = 0, maxX2 = 0, ink2 = 0;
+      for (let ly = 1; ly < winH - 1; ly++) {
+        const off = ly * winW;
+        for (let lx = 1; lx < winW - 1; lx++) {
+          const lp = off + lx;
+          if (outside[lp]) continue;
+          const d1 = Math.hypot(lx - x1, ly - y1) / r1;
+          const d2 = Math.hypot(lx - cand.x, ly - cand.y) / cand.r2;
+          if (d1 <= d2) {
+            if (ly < minY1) minY1 = ly;
+            if (lx < minX1) minX1 = lx;
+            if (ly > maxY1) maxY1 = ly;
+            if (lx > maxX1) maxX1 = lx;
+            if (holeMask[lp]) ink1++;
+          } else {
+            if (ly < minY2) minY2 = ly;
+            if (lx < minX2) minX2 = lx;
+            if (ly > maxY2) maxY2 = ly;
+            if (lx > maxX2) maxX2 = lx;
+            if (holeMask[lp]) ink2++;
+          }
+        }
+      }
+
+      if (ink1 < minSubInk || ink2 < minSubInk) continue;
+      if (maxX1 - minX1 < minDim || maxY1 - minY1 < minDim) continue;
+      if (maxX2 - minX2 < minDim || maxY2 - minY2 < minDim) continue;
+
+      const buildPart = (ty1, tx1, ty2, tx2) => {
+        const gx1 = winX + tx1;
+        const gy1 = winY + ty1;
+        const gx2 = winX + tx2;
+        const gy2 = winY + ty2;
+        return {
+          bbox: [
+            clamp(Math.round((gy1 / h) * 1000), 0, 1000),
+            clamp(Math.round((gx1 / w) * 1000), 0, 1000),
+            clamp(Math.round((gy2 / h) * 1000), 0, 1000),
+            clamp(Math.round((gx2 / w) * 1000), 0, 1000)
+          ],
+          px: {
+            x: Math.round(gx1 * scaleBackX),
+            y: Math.round(gy1 * scaleBackY),
+            w: Math.round((gx2 - gx1 + 1) * scaleBackX),
+            h: Math.round((gy2 - gy1 + 1) * scaleBackY)
+          },
+          glyphCount
+        };
+      };
+
+      return [buildPart(minY1, minX1, maxY1, maxX1), buildPart(minY2, minX2, maxY2, maxX2)];
+    }
+
+    return null;
+  }
+
+  /**
    * Deterministically detects enclosed bright manga speech bubbles & narration boxes containing
    * dark text strokes (Set-of-Mark pre-detection). Eliminates Vision-LLM bbox hallucinations and
    * missed bubbles so small/lite models produce consistent, locked placement on the very first try!
@@ -1258,14 +1679,14 @@
   OT.detectPageBubbles = function detectPageBubbles(rgba, imgW, imgH) {
     if (!rgba || imgW < 64 || imgH < 64) return [];
 
-    // Dark-preserving (min-luma) downsample only when > 1150px so thin 1px ornate borders
-    // NEVER break or open pinhole leaks while keeping detection fast (< 80ms) on large pages!
+    // Box-average downsample only when > 1500px so <= 1440px pages run on native pixels without
+    // min-luma stroke dilation fusing outlined kanji (e.g. nameplates) or thickening face lines.
     let w = imgW;
     let h = imgH;
     let src = rgba;
     const maxDim = Math.max(imgW, imgH);
-    if (maxDim > 1150) {
-      const scale = 1000 / maxDim;
+    if (maxDim > 1500) {
+      const scale = 1200 / maxDim;
       w = Math.max(64, Math.round(imgW * scale));
       h = Math.max(64, Math.round(imgH * scale));
       src = new Uint8ClampedArray(w * h * 4);
@@ -1278,23 +1699,24 @@
         for (let x = 0; x < w; x++) {
           const sx0 = Math.min(imgW - 1, Math.floor(x * stepX));
           const sx1 = Math.min(imgW - 1, Math.ceil((x + 1) * stepX) - 1);
-          let bestIdx = (sy0 * imgW + sx0) * 4;
-          let minSum = rgba[bestIdx] + rgba[bestIdx + 1] + rgba[bestIdx + 2];
+          let rSum = 0;
+          let gSum = 0;
+          let bSum = 0;
+          let count = 0;
           for (let sy = sy0; sy <= sy1; sy++) {
             const row = sy * imgW;
             for (let sx = sx0; sx <= sx1; sx++) {
               const idx = (row + sx) * 4;
-              const sum = rgba[idx] + rgba[idx + 1] + rgba[idx + 2];
-              if (sum < minSum) {
-                minSum = sum;
-                bestIdx = idx;
-              }
+              rSum += rgba[idx];
+              gSum += rgba[idx + 1];
+              bSum += rgba[idx + 2];
+              count++;
             }
           }
           const dIdx = (dstRow + x) * 4;
-          src[dIdx] = rgba[bestIdx];
-          src[dIdx + 1] = rgba[bestIdx + 1];
-          src[dIdx + 2] = rgba[bestIdx + 2];
+          src[dIdx] = Math.round(rSum / count);
+          src[dIdx + 1] = Math.round(gSum / count);
+          src[dIdx + 2] = Math.round(bSum / count);
           src[dIdx + 3] = 255;
         }
       }
@@ -1318,6 +1740,11 @@
     const maxArea = Math.round(total * 0.28);
     const minW = Math.max(32, Math.round(w * 0.048));
     const minH = Math.max(22, Math.round(h * 0.022));
+    const resScale = Math.max(1, Math.min(w, h) / 720);
+    const minDarkHole = Math.round(30 * resScale * resScale);
+    const minGlyphPx = Math.max(4, Math.round(4 * resScale * resScale));
+    const subMinDim = Math.round(5 * resScale);
+    const subMinArea = Math.round(8 * resScale * resScale);
     const candidates = [];
 
     for (let start = 0; start < total; start++) {
@@ -1329,11 +1756,14 @@
 
       let minX = w, minY = h, maxX = 0, maxY = 0;
       let frameTop = 0, frameBot = 0, frameLeft = 0, frameRight = 0;
+      let pureWhitePixels = 0;
 
       while (qh < qt) {
         const p = q[qh++];
         const y = (p / w) | 0;
         const x = p - y * w;
+        const sIdx = p * 4;
+        if (src[sIdx] >= 245 && src[sIdx + 1] >= 245 && src[sIdx + 2] >= 245) pureWhitePixels++;
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
         if (y < minY) minY = y;
@@ -1404,6 +1834,7 @@
 
       let interiorArea = 0;
       let darkHolePixels = 0;
+      let grayHolePixels = 0;
       let borderPixels = 0;
       let darkBorderPixels = 0;
       const holeMask = new Uint8Array(winTot);
@@ -1420,6 +1851,8 @@
               if (lum < 150) {
                 darkHolePixels++;
                 holeMask[lp] = 1;
+              } else {
+                grayHolePixels++;
               }
             }
           } else if (compMask[lp - 1] || compMask[lp + 1] || compMask[lp - winW] || compMask[lp + winW]) {
@@ -1431,52 +1864,129 @@
         }
       }
 
-      if (interiorArea < minArea || darkHolePixels < 30) continue;
+      if (interiorArea < minArea || darkHolePixels < minDarkHole) continue;
       const inkRatio = darkHolePixels / interiorArea;
       const borderDarkRatio = borderPixels > 0 ? darkBorderPixels / borderPixels : 0;
       const fillRatio = interiorArea / (bw * bh);
 
       const hVis = new Uint8Array(winTot);
       let glyphCount = 0;
+      let substantialGlyphs = 0;
       let maxGlyphArea = 0;
+      let maxGH = 0;
+      const glyphHeights = [];
       for (let lp = 0; lp < winTot; lp++) {
         if (!holeMask[lp] || hVis[lp]) continue;
         let hqh = 0;
         let hqt = 0;
+        let gx1 = winW, gx2 = 0, gy1 = winH, gy2 = 0;
         hVis[lp] = 1;
         rq[hqt++] = lp;
         while (hqh < hqt) {
           const cp = rq[hqh++];
           const ly = (cp / winW) | 0;
           const lx = cp - ly * winW;
+          if (lx < gx1) gx1 = lx;
+          if (lx > gx2) gx2 = lx;
+          if (ly < gy1) gy1 = ly;
+          if (ly > gy2) gy2 = ly;
           if (lx > 0 && holeMask[cp - 1] && !hVis[cp - 1]) { hVis[cp - 1] = 1; rq[hqt++] = cp - 1; }
           if (lx + 1 < winW && holeMask[cp + 1] && !hVis[cp + 1]) { hVis[cp + 1] = 1; rq[hqt++] = cp + 1; }
           if (ly > 0 && holeMask[cp - winW] && !hVis[cp - winW]) { hVis[cp - winW] = 1; rq[hqt++] = cp - winW; }
           if (ly + 1 < winH && holeMask[cp + winW] && !hVis[cp + winW]) { hVis[cp + winW] = 1; rq[hqt++] = cp + winW; }
         }
-        if (hqt >= 4) {
+        if (hqt >= minGlyphPx) {
           glyphCount++;
+          const gw = gx2 - gx1 + 1;
+          const gh = gy2 - gy1 + 1;
+          if (Math.max(gw, gh) >= subMinDim && hqt >= subMinArea) substantialGlyphs++;
           if (hqt > maxGlyphArea) maxGlyphArea = hqt;
+          if (gh > maxGH) maxGH = gh;
+          glyphHeights.push(gh);
         }
       }
 
       const maxGlyphFrac = maxGlyphArea / interiorArea;
+      const pureWhiteRatio = area > 0 ? pureWhitePixels / area : 0;
+      glyphHeights.sort((a, b) => a - b);
+      const medGH = (glyphHeights[Math.floor(glyphHeights.length / 2)] || 0) / resScale;
+      const grayToInk = grayHolePixels / Math.max(1, darkHolePixels);
+      const isRectCaption =
+        fillRatio >= 0.90 &&
+        ((glyphCount >= 8 && borderDarkRatio >= 0.42) ||
+          (glyphCount >= 14 && substantialGlyphs >= 10 && borderDarkRatio >= 0.34));
+      const hasDenseText =
+        (substantialGlyphs >= 16 && medGH >= 3.5) ||
+        (substantialGlyphs >= 10 && medGH >= 3.5 && grayToInk <= 0.85 && borderDarkRatio >= 0.65);
+      const passesAntiFace =
+        isRectCaption ||
+        hasDenseText ||
+        (grayToInk <= 0.85 && medGH >= 4.5 && substantialGlyphs >= 2);
+
+      // Crisp short speech bubbles (e.g. フッ, エリー, お兄さーん, えっ) have 3-4 glyphs inside a
+      // pure-white, cleanly outlined oval — catch them without catching shaded anime faces!
+      const isCrispShortBubble =
+        glyphCount >= 3 &&
+        borderDarkRatio >= 0.68 &&
+        fillRatio >= 0.56 &&
+        pureWhiteRatio >= 0.92 &&
+        inkRatio >= 0.022;
+      const isStandardBubble =
+        (borderDarkRatio >= 0.48 || (borderDarkRatio >= 0.34 && glyphCount >= 14)) &&
+        glyphCount >= 6 &&
+        fillRatio >= 0.48 &&
+        pureWhiteRatio >= 0.88 &&
+        inkRatio >= 0.022;
+      const maybeConjoinedDiagonal =
+        !isCrispShortBubble &&
+        !isStandardBubble &&
+        !isRectCaption &&
+        borderDarkRatio >= 0.68 &&
+        pureWhiteRatio >= 0.93 &&
+        fillRatio >= 0.34 &&
+        glyphCount >= 12 &&
+        inkRatio >= 0.022;
+
       if (
-        (borderDarkRatio >= 0.42 || (borderDarkRatio >= 0.32 && glyphCount >= 12)) &&
-        glyphCount >= 5 &&
-        inkRatio >= 0.012 &&
+        passesAntiFace &&
+        (isCrispShortBubble || isStandardBubble || isRectCaption || maybeConjoinedDiagonal) &&
         inkRatio <= 0.45 &&
-        maxGlyphFrac <= 0.15 &&
-        fillRatio >= 0.32
+        maxGlyphFrac <= 0.15
       ) {
         const scaleBackX = imgW / w;
         const scaleBackY = imgH / h;
 
+        let splitParts = null;
+        if (!isRectCaption) {
+          splitParts = tryFigure8Split(
+            outside,
+            holeMask,
+            winW,
+            winH,
+            winX,
+            winY,
+            w,
+            h,
+            scaleBackX,
+            scaleBackY,
+            resScale,
+            darkHolePixels,
+            glyphCount
+          );
+        }
+        if (maybeConjoinedDiagonal && !splitParts) continue;
+
         // Detect stepped multi-box narration frames (e.g. stacked ornate character-intro boxes)
         // that share a connected white interior with a sharp horizontal step & ink gap, and split
         // them into separate anchors so each box gets its own clean, centered translated block!
-        let splitParts = null;
-        if (bw >= 70 && bh >= 100 && darkHolePixels >= 160) {
+        if (
+          !splitParts &&
+          fillRatio >= 0.62 &&
+          inkRatio >= 0.045 &&
+          bw >= Math.round(70 * resScale) &&
+          bh >= Math.round(100 * resScale) &&
+          darkHolePixels >= Math.round(160 * resScale * resScale)
+        ) {
           const rowLeft = new Int32Array(winH).fill(-1);
           const rowRight = new Int32Array(winH).fill(-1);
           const rowInk = new Int32Array(winH);
@@ -1582,7 +2092,10 @@
           }
         }
 
-        const isHighConf = glyphCount >= 8 && borderDarkRatio >= 0.55;
+        const isSfxLike = !isRectCaption && (maxGH / resScale) >= 34 && maxGlyphFrac >= 0.028 && glyphCount <= 14;
+        const isHighConf =
+          !isSfxLike &&
+          (isRectCaption || isCrispShortBubble || (glyphCount >= 8 && borderDarkRatio >= 0.55));
         if (splitParts) {
           for (const part of splitParts) candidates.push({ ...part, highConf: isHighConf });
         } else {

@@ -6,6 +6,7 @@
   "description": "Torii-style Chrome extension for in-place image & manga translation powered by your own OmniRoute provider.",
   "scripts": {
     "test": "node --test tests/core.test.mjs",
-    "generate-icons": "node scripts/generate-icons.mjs"
+    "generate-icons": "node scripts/generate-icons.mjs",
+    "setup-onnx": "node scripts/setup-onnx.mjs"
   }
 }
