@@ -317,8 +317,38 @@
   const CHROME_CLASS_RE =
     /(?:^|[\s_-])(avatar|profile|user-?pic|pfp|icon|logo|badge|emoji|sticker|comment|comments|reply|sidebar|navbar|topbar|footer|header|widget|ad-?box|adsense|banner|promo|recommend|related|thumbnail|thumb|cover-?card|manga-?card)(?:$|[\s_-])/i;
 
+  // Decorative backdrops: e.g. a title page's full-width banner that is the cover thumbnail
+  // stretched and blurred/faded with CSS. Real comic pages are never blurred, faded or
+  // blown up far beyond their native resolution.
+  const MAX_UPSCALE = 2;
+  function isDecorativeBackdrop(el) {
+    const rect = el.getBoundingClientRect();
+    const natW = el instanceof HTMLImageElement ? el.naturalWidth : el.width;
+    const natH = el instanceof HTMLImageElement ? el.naturalHeight : el.height;
+    if (natW > 0 && natH > 0 && (rect.width > natW * MAX_UPSCALE || rect.height > natH * MAX_UPSCALE)) {
+      return true;
+    }
+    let cur = el;
+    for (let depth = 0; cur && depth < 4; depth++, cur = cur.parentElement) {
+      if (cur.tagName === 'BODY' || cur.tagName === 'HTML') break;
+      let cs = null;
+      try {
+        cs = getComputedStyle(cur);
+      } catch {
+        cs = null;
+      }
+      if (!cs) continue;
+      if (/blur\(/i.test(cs.filter || '') || /blur\(/i.test(cs.backdropFilter || '')) return true;
+      const op = Number(cs.opacity);
+      if (Number.isFinite(op) && op < 0.85) return true;
+      if (depth === 0 && parseInt(cs.zIndex, 10) < 0) return true;
+    }
+    return false;
+  }
+
   function isAutoScrollComicCandidate(el) {
     if (!isEligibleElement(el)) return false;
+    if (isDecorativeBackdrop(el)) return false;
 
     const rect = el.getBoundingClientRect();
     let cs = null;
@@ -785,6 +815,7 @@
     if (!settings) await loadCurrentSettings();
 
     const targets = getEligibleElementsSorted().filter((el) => {
+      if (isDecorativeBackdrop(el)) return false;
       const st = items.get(el);
       return !st || st.status !== 'done';
     });
