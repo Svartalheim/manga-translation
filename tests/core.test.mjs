@@ -2196,3 +2196,101 @@ test('bubble-cleaner: planPageCleaning cleanly flood-fills narrow white bubble o
     `textRect must stay strictly inside bubble instead of escaping onto dark wall: ${JSON.stringify(lay.textRect)}`
   );
 });
+
+test('auto-scroll comic filter accepts manga/webtoon pages and rejects icons, avatars, banners, and chrome', () => {
+  const utils = loadContentModule('content/utils.js');
+  assert.equal(typeof utils.isLikelyComicImage, 'function');
+
+  // MSG sync for per-tab auto-scroll
+  assert.equal(utils.MSG.GET_TAB_AUTO_SCROLL, MSG.GET_TAB_AUTO_SCROLL);
+  assert.equal(utils.MSG.SET_TAB_AUTO_SCROLL, MSG.SET_TAB_AUTO_SCROLL);
+  assert.equal(utils.MSG.CMD_SET_TAB_AUTO_SCROLL, MSG.CMD_SET_TAB_AUTO_SCROLL);
+
+  // Real manga page, tall webtoon strip, and double-page spread -> accepted
+  assert.equal(
+    utils.isLikelyComicImage({
+      rectW: 720,
+      rectH: 1024,
+      naturalW: 720,
+      naturalH: 1024,
+      src: 'https://cdn.example.com/ch12/003.webp'
+    }),
+    true
+  );
+  assert.equal(
+    utils.isLikelyComicImage({
+      rectW: 680,
+      rectH: 2400,
+      naturalW: 800,
+      naturalH: 2800,
+      src: 'https://cdn.example.com/webtoon/ep4_part2.jpg'
+    }),
+    true
+  );
+  assert.equal(
+    utils.isLikelyComicImage({
+      rectW: 1100,
+      rectH: 780,
+      naturalW: 1600,
+      naturalH: 1130,
+      src: 'https://cdn.example.com/ch12/spread_04_05.png'
+    }),
+    true
+  );
+
+  // Profile photos, avatars, icons, banners, thumbnails, chrome -> rejected
+  assert.equal(
+    utils.isLikelyComicImage({
+      rectW: 280,
+      rectH: 280,
+      naturalW: 512,
+      naturalH: 512,
+      src: 'https://cdn.example.com/users/42/avatar.png',
+      isCircular: true
+    }),
+    false
+  );
+  assert.equal(
+    utils.isLikelyComicImage({
+      rectW: 320,
+      rectH: 320,
+      naturalW: 400,
+      naturalH: 400,
+      src: 'https://cdn.example.com/u/12345.png',
+      alt: 'User profile photo',
+      className: 'comment-pfp'
+    }),
+    false
+  );
+  assert.equal(
+    utils.isLikelyComicImage({
+      rectW: 64,
+      rectH: 64,
+      naturalW: 128,
+      naturalH: 128,
+      src: 'https://cdn.example.com/assets/icon-home.png'
+    }),
+    false
+  );
+  assert.equal(
+    utils.isLikelyComicImage({
+      rectW: 900,
+      rectH: 180,
+      naturalW: 900,
+      naturalH: 180,
+      src: 'https://cdn.example.com/promo/top-banner.png'
+    }),
+    false
+  );
+  assert.equal(
+    utils.isLikelyComicImage({
+      rectW: 700,
+      rectH: 950,
+      naturalW: 700,
+      naturalH: 950,
+      src: 'https://cdn.example.com/sidebar/promo.png',
+      inChromeContainer: true
+    }),
+    false
+  );
+});

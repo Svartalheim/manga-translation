@@ -4,10 +4,16 @@
 
   let settings = null;
   let pageEnabledOverride = null; // null = OFF by default (unless domain is in enabledDomains/autoTranslateDomains)
+  let tabAutoScrollEnabled = false; // per-tab auto-translate on scroll (persisted in chrome.storage.session)
   let overlaysVisible = true;
   let batchCancelled = false;
   let batchRunning = false;
   let batchProgress = { done: 0, total: 0, errors: 0 };
+
+  // Concurrency-limited queue for scroll-triggered auto-translation
+  const scrollQueue = [];
+  const scrollQueuedSet = new Set();
+  let scrollActiveWorkers = 0;
 
   // Map<HTMLElement, ItemState>
   // ItemState: { el, status: 'idle'|'translating'|'done'|'error', sourceInfo, regions, meta, overlayCanvas, toolbarEl, hiddenOriginal: false, errorMsg }
@@ -264,6 +270,7 @@
 
   function isPageEnabled() {
     if (pageEnabledOverride !== null) return pageEnabledOverride;
+    if (tabAutoScrollEnabled) return true;
     if (isDomainDisabled()) return false;
     return isDomainAllowedByRule();
   }
@@ -299,9 +306,73 @@
 
   function isAutoTranslateActive() {
     if (!isPageEnabled()) return false;
+    if (tabAutoScrollEnabled) return true;
     if (settings?.autoTranslate) return true;
     const host = location.hostname.toLowerCase();
     return (settings?.autoTranslateDomains || []).some((d) => host === d || host.endsWith(`.${d}`));
+  }
+
+  const CHROME_CONTAINER_SELECTOR =
+    'header, nav, footer, aside, [role="banner"], [role="navigation"], [role="complementary"], [role="contentinfo"]';
+  const CHROME_CLASS_RE =
+    /(?:^|[\s_-])(avatar|profile|user-?pic|pfp|icon|logo|badge|emoji|sticker|comment|comments|reply|sidebar|navbar|topbar|footer|header|widget|ad-?box|adsense|banner|promo|recommend|related|thumbnail|thumb|cover-?card|manga-?card)(?:$|[\s_-])/i;
+
+  function isAutoScrollComicCandidate(el) {
+    if (!isEligibleElement(el)) return false;
+
+    const rect = el.getBoundingClientRect();
+    let cs = null;
+    try {
+      cs = getComputedStyle(el);
+    } catch {
+      cs = null;
+    }
+
+    // Check if inside site chrome (header/nav/footer/sidebar/comments/cards)
+    let inChromeContainer = Boolean(el.closest?.(CHROME_CONTAINER_SELECTOR));
+    if (!inChromeContainer) {
+      let cur = el.parentElement;
+      for (let depth = 0; cur && depth < 4; depth++, cur = cur.parentElement) {
+        const tag = cur.tagName;
+        if (tag === 'BODY' || tag === 'HTML' || tag === 'MAIN' || tag === 'ARTICLE') break;
+        const cls = typeof cur.className === 'string' ? cur.className : '';
+        const id = cur.id || '';
+        if (CHROME_CLASS_RE.test(`${cls} ${id}`)) {
+          inChromeContainer = true;
+          break;
+        }
+      }
+    }
+
+    // Detect circular avatar styling (border-radius >= 45% or >= 42% of min side on near-square box)
+    let isCircular = false;
+    if (cs) {
+      const br = cs.borderRadius || '';
+      const aspect = rect.width / Math.max(1, rect.height);
+      if (aspect >= 0.75 && aspect <= 1.33) {
+        if (br.includes('%')) {
+          const pct = parseFloat(br);
+          if (Number.isFinite(pct) && pct >= 45) isCircular = true;
+        } else {
+          const px = parseFloat(br);
+          if (Number.isFinite(px) && px >= Math.min(rect.width, rect.height) * 0.42) isCircular = true;
+        }
+      }
+    }
+
+    return OT.isLikelyComicImage({
+      rectW: rect.width,
+      rectH: rect.height,
+      naturalW: el instanceof HTMLImageElement ? el.naturalWidth : el.width,
+      naturalH: el instanceof HTMLImageElement ? el.naturalHeight : el.height,
+      src: el instanceof HTMLImageElement ? el.currentSrc || el.src : '',
+      alt: el instanceof HTMLImageElement ? el.alt || '' : '',
+      className: typeof el.className === 'string' ? el.className : '',
+      id: el.id || '',
+      inChromeContainer,
+      isCircular,
+      viewportW: window.innerWidth || 1200
+    });
   }
 
   function isEligibleElement(el) {
@@ -814,13 +885,68 @@
     OT.showToast('Cleared translated overlays on this page', 'info', 1800);
   }
 
-  // Auto-translate scroll observer
+  // Auto-translate scroll observer with concurrency-limited queue
+  function isNearViewport(el, marginPx = 450) {
+    const r = el.getBoundingClientRect();
+    const vh = window.innerHeight || 900;
+    return r.bottom >= -marginPx && r.top <= vh + marginPx;
+  }
+
+  function clearScrollQueue() {
+    scrollQueue.length = 0;
+    scrollQueuedSet.clear();
+  }
+
+  function pumpScrollQueue() {
+    if (!isAutoTranslateActive()) {
+      clearScrollQueue();
+      return;
+    }
+    const maxWorkers = Math.min(4, Math.max(1, Number(settings?.maxConcurrency) || 2));
+    while (scrollActiveWorkers < maxWorkers && scrollQueue.length > 0) {
+      const el = scrollQueue.shift();
+      scrollQueuedSet.delete(el);
+      if (!el || !el.isConnected || !isAutoScrollComicCandidate(el)) continue;
+      const st = items.get(el);
+      if (st && st.status !== 'idle') continue;
+      // If images above finished loading and pushed this page far off-screen,
+      // skip translating it now and re-observe until the user actually scrolls to it.
+      if (!isNearViewport(el, 450)) {
+        intersectionObserver?.observe(el);
+        continue;
+      }
+      scrollActiveWorkers++;
+      translateElement(el, { silent: true })
+        .catch(() => {})
+        .finally(() => {
+          scrollActiveWorkers = Math.max(0, scrollActiveWorkers - 1);
+          pumpScrollQueue();
+        });
+    }
+  }
+
+  function enqueueScrollCandidate(el) {
+    if (!el || scrollQueuedSet.has(el)) return;
+    if (!isAutoScrollComicCandidate(el)) return;
+    if (!isNearViewport(el, 450)) return;
+    const st = items.get(el);
+    if (st && st.status !== 'idle') return;
+    scrollQueuedSet.add(el);
+    scrollQueue.push(el);
+    // Always prioritize pages closest to the top of the current viewport
+    scrollQueue.sort((a, b) => Math.abs(a.getBoundingClientRect().top) - Math.abs(b.getBoundingClientRect().top));
+    pumpScrollQueue();
+  }
+
   function setupAutoTranslateObserver() {
     if (intersectionObserver) {
       intersectionObserver.disconnect();
       intersectionObserver = null;
     }
-    if (!isAutoTranslateActive()) return;
+    if (!isAutoTranslateActive()) {
+      clearScrollQueue();
+      return;
+    }
 
     intersectionObserver = new IntersectionObserver(
       (entries) => {
@@ -828,18 +954,14 @@
           if (!entry.isIntersecting) continue;
           const el = entry.target;
           intersectionObserver?.unobserve(el);
-          if (!isEligibleElement(el)) continue;
-          const st = items.get(el);
-          if (!st || st.status === 'idle') {
-            translateElement(el, { silent: true });
-          }
+          enqueueScrollCandidate(el);
         }
       },
       { rootMargin: '450px 0px' }
     );
 
     for (const el of document.querySelectorAll('img, canvas')) {
-      if (isEligibleElement(el)) {
+      if (isAutoScrollComicCandidate(el)) {
         const st = items.get(el);
         if (!st || st.status === 'idle') {
           intersectionObserver.observe(el);
@@ -897,11 +1019,11 @@
               el.addEventListener(
                 'load',
                 () => {
-                  if (isEligibleElement(el)) intersectionObserver?.observe(el);
+                  if (isAutoScrollComicCandidate(el)) intersectionObserver?.observe(el);
                 },
                 { once: true }
               );
-            } else if (isEligibleElement(el)) {
+            } else if (isAutoScrollComicCandidate(el)) {
               intersectionObserver?.observe(el);
             }
           }
@@ -942,6 +1064,18 @@
         case OT.MSG.CMD_SET_PAGE_ENABLED:
           setPageEnabled(Boolean(msg.enabled), { notify: Boolean(msg.notify) });
           return { ok: true, pageEnabled: isPageEnabled() };
+
+        case OT.MSG.CMD_SET_TAB_AUTO_SCROLL:
+          tabAutoScrollEnabled = Boolean(msg.enabled);
+          if (tabAutoScrollEnabled && !isPageEnabled()) {
+            pageEnabledOverride = true;
+          }
+          setupAutoTranslateObserver();
+          return {
+            ok: true,
+            tabAutoScroll: tabAutoScrollEnabled,
+            pageEnabled: isPageEnabled()
+          };
 
         case OT.MSG.CMD_TRANSLATE_ALL:
           if (!isPageEnabled()) setPageEnabled(true);
@@ -992,6 +1126,8 @@
             ok: true,
             hostname: location.hostname,
             pageEnabled: isPageEnabled(),
+            tabAutoScroll: tabAutoScrollEnabled,
+            autoScrollActive: isAutoTranslateActive(),
             eligibleCount,
             translatedCount,
             translatingCount,
@@ -1011,6 +1147,12 @@
 
   async function init() {
     await loadCurrentSettings();
+    try {
+      const res = await OT.sendMessage({ type: OT.MSG.GET_TAB_AUTO_SCROLL });
+      if (res?.ok) tabAutoScrollEnabled = Boolean(res.enabled);
+    } catch {
+      // Ignore if background unavailable
+    }
     attachGlobalListeners();
     setupAutoTranslateObserver();
   }

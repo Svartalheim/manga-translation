@@ -232,14 +232,24 @@ async function loadAndRenderLogs() {
   }
   tbody.innerHTML = logs
     .map((log) => {
-      const time = new Date(log.timestamp).toLocaleTimeString();
+      const d = new Date(log.timestamp);
+      const dateTime = Number.isNaN(d.getTime())
+        ? '-'
+        : d.toLocaleString(undefined, {
+            year: 'numeric',
+            month: 'short',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit'
+          });
       const statusHtml = log.ok
         ? '<span class="badge-ok">OK</span>'
         : `<span class="badge-err" title="${String(log.error || '').replace(/"/g, '&quot;')}">${log.error || 'Error'}</span>`;
       const modeTag = log.mode ? ` (${log.mode})` : '';
       return `
         <tr>
-          <td>${time}</td>
+          <td>${dateTime}</td>
           <td>${log.hostname || '-'}</td>
           <td><code>${log.modelUsed || '-'}</code>${modeTag}</td>
           <td>${log.regionCount ?? '-'}</td>

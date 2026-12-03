@@ -20,6 +20,58 @@ import {
 
 // Per-tab rolling context memory for consistent names/terms across manga pages
 const tabContextMap = new Map();
+// Per-tab auto-translate-on-scroll state (persisted in chrome.storage.session across SW sleep & chapter nav)
+const TAB_AUTO_SCROLL_KEY = 'omnitorii_tab_auto_scroll_v1';
+const tabAutoScrollMemory = new Set();
+
+async function loadTabAutoScrollSet() {
+  try {
+    if (chrome.storage?.session) {
+      const data = await chrome.storage.session.get(TAB_AUTO_SCROLL_KEY);
+      const arr = Array.isArray(data?.[TAB_AUTO_SCROLL_KEY]) ? data[TAB_AUTO_SCROLL_KEY] : [];
+      tabAutoScrollMemory.clear();
+      for (const id of arr) {
+        if (Number.isInteger(id)) tabAutoScrollMemory.add(id);
+      }
+    }
+  } catch {
+    // Fallback to in-memory set
+  }
+  return tabAutoScrollMemory;
+}
+
+async function saveTabAutoScrollSet(set) {
+  try {
+    if (chrome.storage?.session) {
+      await chrome.storage.session.set({ [TAB_AUTO_SCROLL_KEY]: [...set] });
+    }
+  } catch {
+    // Ignore storage.session errors
+  }
+}
+
+async function getTabAutoScroll(tabId) {
+  if (!Number.isInteger(tabId)) return false;
+  const set = await loadTabAutoScrollSet();
+  return set.has(tabId);
+}
+
+async function setTabAutoScroll(tabId, enabled) {
+  if (!Number.isInteger(tabId)) return false;
+  const set = await loadTabAutoScrollSet();
+  if (enabled) set.add(tabId);
+  else set.delete(tabId);
+  await saveTabAutoScrollSet(set);
+  return set.has(tabId);
+}
+
+if (chrome.tabs?.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    tabContextMap.delete(tabId);
+    setTabAutoScroll(tabId, false).catch(() => {});
+  });
+}
+
 // Session translation cache (bounded LRU-like Map)
 const translationCache = new Map();
 const MAX_CACHE_ENTRIES = 120;
@@ -579,6 +631,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case MSG.CLEAR_LOGS: {
         await clearLogs();
         return { ok: true };
+      }
+
+      case MSG.GET_TAB_AUTO_SCROLL: {
+        const tabId = message.tabId ?? sender?.tab?.id;
+        const enabled = await getTabAutoScroll(tabId);
+        return { ok: true, enabled };
+      }
+
+      case MSG.SET_TAB_AUTO_SCROLL: {
+        const tabId = message.tabId ?? sender?.tab?.id;
+        const enabled = await setTabAutoScroll(tabId, Boolean(message.enabled));
+        if (Number.isInteger(tabId)) {
+          await ensureContentScriptAndSend(tabId, {
+            type: MSG.CMD_SET_TAB_AUTO_SCROLL,
+            enabled
+          }).catch(() => {});
+        }
+        return { ok: true, enabled };
       }
 
       default:

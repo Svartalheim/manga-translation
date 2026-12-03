@@ -14,6 +14,8 @@
     GET_LOGS: 'OMNITORII_GET_LOGS',
     CLEAR_LOGS: 'OMNITORII_CLEAR_LOGS',
     OFFSCREEN_DETECT_BUBBLES: 'OMNITORII_OFFSCREEN_DETECT_BUBBLES',
+    GET_TAB_AUTO_SCROLL: 'OMNITORII_GET_TAB_AUTO_SCROLL',
+    SET_TAB_AUTO_SCROLL: 'OMNITORII_SET_TAB_AUTO_SCROLL',
 
     CMD_TRANSLATE_ALL: 'OMNITORII_CMD_TRANSLATE_ALL',
     CMD_STOP_BATCH: 'OMNITORII_CMD_STOP_BATCH',
@@ -24,6 +26,7 @@
     CMD_TRANSLATE_SRC: 'OMNITORII_CMD_TRANSLATE_SRC',
     CMD_GET_PAGE_STATUS: 'OMNITORII_CMD_GET_PAGE_STATUS',
     CMD_SET_PAGE_ENABLED: 'OMNITORII_CMD_SET_PAGE_ENABLED',
+    CMD_SET_TAB_AUTO_SCROLL: 'OMNITORII_CMD_SET_TAB_AUTO_SCROLL',
     SETTINGS_UPDATED: 'OMNITORII_SETTINGS_UPDATED'
   };
 
@@ -162,6 +165,47 @@
       toast.style.transform = 'translateY(6px)';
       setTimeout(() => toast.remove(), 260);
     }, durationMs);
+  };
+
+  const NON_COMIC_ASSET_RE =
+    /(?:^|[\s/_.-])(avatar|gravatar|profile|pfp|user-?pic|icon|favicon|logo|badge|emoji|emote|smiley|sticker|spinner|loader|loading|placeholder|banner|advert|adsense|ad-?box|sponsor|promo|discord|patreon|ko-?fi|paypal|twitter|facebook|instagram|tiktok|thumb(?:nail)?|cover-?card|manga-?card)(?:$|[\s/_.-])/i;
+
+  /**
+   * Heuristic filter for auto-translate-on-scroll so it targets actual manga/webtoon
+   * reader pages instead of site chrome (avatars, profile photos, icons, logos, ads, thumbnails).
+   */
+  OT.isLikelyComicImage = function isLikelyComicImage(info = {}) {
+    const rectW = Number(info.rectW) || 0;
+    const rectH = Number(info.rectH) || 0;
+    const naturalW = Number(info.naturalW) || 0;
+    const naturalH = Number(info.naturalH) || 0;
+    const viewportW = Number(info.viewportW) || 1200;
+
+    if (info.inChromeContainer) return false;
+    if (info.isCircular) return false;
+
+    const src = String(info.src || '');
+    const cleanSrc = src.split(/[?#]/)[0].toLowerCase();
+    if (cleanSrc.endsWith('.svg') || cleanSrc.endsWith('.ico')) return false;
+
+    const metaText = `${src} ${info.alt || ''} ${info.className || ''} ${info.id || ''}`;
+    if (NON_COMIC_ASSET_RE.test(metaText)) return false;
+
+    const minRenderedW = Math.min(260, Math.max(180, Math.round(viewportW * 0.35)));
+    const minRenderedH = 260;
+    if (rectW < minRenderedW || rectH < minRenderedH) return false;
+
+    if (naturalW > 0 && naturalH > 0 && (naturalW < 240 || naturalH < 240)) {
+      return false;
+    }
+
+    const aspect = rectW / Math.max(1, rectH);
+    // Reject wide leaderboard/ad banners
+    if (aspect > 3.2 && rectH < 300) return false;
+    // Reject small square avatars / recommendation cards
+    if (Math.max(rectW, rectH) < 340 && aspect >= 0.75 && aspect <= 1.33) return false;
+
+    return true;
   };
 
   OT.utilsReady = true;

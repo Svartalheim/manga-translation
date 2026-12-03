@@ -9,6 +9,7 @@ import { getActiveProfile } from '../shared/storage.js';
 let settings = null;
 let currentTab = null;
 let currentHostname = '';
+let currentTabAutoScroll = false;
 
 const $ = (id) => document.getElementById(id);
 
@@ -150,14 +151,43 @@ function syncUiFromSettings() {
   $('target-lang').value = settings.targetLang || 'English';
   $('style-select').value = settings.translationStyle || 'manga';
 
-  $('chk-auto').checked = Boolean(settings.autoTranslate);
   $('chk-hover').checked = settings.showHoverButton !== false;
   $('chk-sfx').checked = settings.translateSfx !== false;
+  syncAutoScrollPill();
+}
 
-  if (currentHostname) {
-    $('row-domain-auto').style.display = 'flex';
-    $('current-domain').textContent = currentHostname;
-    $('chk-domain-auto').checked = (settings.autoTranslateDomains || []).includes(currentHostname);
+function getEffectiveAutoScrollMode() {
+  if (currentHostname && matchesDomainList(currentHostname, settings?.autoTranslateDomains)) {
+    return 'site';
+  }
+  if (currentTabAutoScroll) return 'tab';
+  return 'off';
+}
+
+function syncAutoScrollPill() {
+  const mode = getEffectiveAutoScrollMode();
+  const btns = document.querySelectorAll('#auto-scroll-switch .mode-btn');
+  btns.forEach((btn) => {
+    const active = btn.dataset.autoMode === mode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-checked', String(active));
+  });
+
+  const siteBtn = $('btn-auto-site');
+  if (siteBtn) {
+    siteBtn.disabled = !currentHostname;
+    siteBtn.title = currentHostname ? `Always auto-translate on ${currentHostname}` : 'Not available on this page';
+  }
+
+  const hint = $('auto-scroll-hint');
+  if (hint) {
+    if (mode === 'site' && currentHostname) {
+      hint.textContent = currentHostname;
+    } else if (mode === 'tab') {
+      hint.textContent = 'This tab · comic pages';
+    } else {
+      hint.textContent = 'Comic pages only';
+    }
   }
 }
 
@@ -274,7 +304,15 @@ async function init() {
     currentHostname = '';
   }
 
-  const res = await sendBg({ type: MSG.GET_SETTINGS });
+  const [res, tabAutoRes] = await Promise.all([
+    sendBg({ type: MSG.GET_SETTINGS }),
+    currentTab?.id
+      ? sendBg({ type: MSG.GET_TAB_AUTO_SCROLL, tabId: currentTab.id }).catch(() => null)
+      : Promise.resolve(null)
+  ]);
+  if (tabAutoRes?.ok) {
+    currentTabAutoScroll = Boolean(tabAutoRes.enabled);
+  }
   if (res?.ok) {
     settings = res.settings;
     syncUiFromSettings();
@@ -373,18 +411,49 @@ async function init() {
   $('target-lang').addEventListener('change', (e) => persistSettings({ targetLang: e.target.value }));
   $('style-select').addEventListener('change', (e) => persistSettings({ translationStyle: e.target.value }));
 
-  $('chk-auto').addEventListener('change', (e) => persistSettings({ autoTranslate: e.target.checked }));
+  document.querySelectorAll('#auto-scroll-switch .mode-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      const mode = btn.dataset.autoMode;
+      const autoSet = new Set(settings.autoTranslateDomains || []);
+      const disabledSet = new Set(settings.disabledDomains || []);
+      const matchHost = (d) => currentHostname && (currentHostname === d || currentHostname.endsWith(`.${d}`));
+
+      if (mode === 'off') {
+        currentTabAutoScroll = false;
+        if (currentTab?.id) {
+          await sendBg({ type: MSG.SET_TAB_AUTO_SCROLL, tabId: currentTab.id, enabled: false });
+        }
+        const nextAuto = [...autoSet].filter((d) => !matchHost(d));
+        await persistSettings({ autoTranslate: false, autoTranslateDomains: nextAuto });
+      } else if (mode === 'tab') {
+        currentTabAutoScroll = true;
+        const nextAuto = [...autoSet].filter((d) => !matchHost(d));
+        await persistSettings({ autoTranslate: false, autoTranslateDomains: nextAuto });
+        if (currentTab?.id) {
+          await sendBg({ type: MSG.SET_TAB_AUTO_SCROLL, tabId: currentTab.id, enabled: true });
+        }
+      } else if (mode === 'site' && currentHostname) {
+        currentTabAutoScroll = false;
+        if (currentTab?.id) {
+          await sendBg({ type: MSG.SET_TAB_AUTO_SCROLL, tabId: currentTab.id, enabled: false });
+        }
+        autoSet.add(currentHostname);
+        const nextDisabled = [...disabledSet].filter((d) => !matchHost(d));
+        await persistSettings({
+          autoTranslate: false,
+          autoTranslateDomains: [...autoSet],
+          disabledDomains: nextDisabled
+        });
+      }
+
+      syncAutoScrollPill();
+      refreshPageStatus();
+    });
+  });
+
   $('chk-hover').addEventListener('change', (e) => persistSettings({ showHoverButton: e.target.checked }));
   $('chk-sfx').addEventListener('change', (e) => persistSettings({ translateSfx: e.target.checked }));
-
-  $('chk-domain-auto').addEventListener('change', async (e) => {
-    if (!currentHostname) return;
-    const set = new Set(settings.autoTranslateDomains || []);
-    if (e.target.checked) set.add(currentHostname);
-    else set.delete(currentHostname);
-    await persistSettings({ autoTranslateDomains: [...set] });
-    refreshPageStatus();
-  });
 
   $('btn-translate-all').addEventListener('click', async () => {
     try {

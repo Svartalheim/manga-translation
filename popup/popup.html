@@ -92,10 +92,17 @@
         <span>Guided AI Redraw (Vision script → Redraw)</span>
         <input type="checkbox" id="chk-guided" />
       </label>
-      <label class="toggle-row">
-        <span>Auto-translate on scroll</span>
-        <input type="checkbox" id="chk-auto" />
-      </label>
+      <div class="toggle-stack" id="row-auto-scroll">
+        <div class="toggle-stack-head">
+          <span>Auto-translate on scroll</span>
+          <span class="toggle-sub" id="auto-scroll-hint">Comic pages only</span>
+        </div>
+        <div class="mode-switch mode-switch-3" id="auto-scroll-switch" role="radiogroup" aria-label="Auto-translate on scroll">
+          <button type="button" class="mode-btn active" data-auto-mode="off">Off</button>
+          <button type="button" class="mode-btn" data-auto-mode="tab">This Tab</button>
+          <button type="button" class="mode-btn" data-auto-mode="site" id="btn-auto-site">This Site</button>
+        </div>
+      </div>
       <label class="toggle-row">
         <span>Show hover button on images</span>
         <input type="checkbox" id="chk-hover" />
@@ -103,10 +110,6 @@
       <label class="toggle-row">
         <span>Translate SFX &amp; signs</span>
         <input type="checkbox" id="chk-sfx" />
-      </label>
-      <label class="toggle-row" id="row-domain-auto" style="display:none;">
-        <span>Always auto on <strong id="current-domain"></strong></span>
-        <input type="checkbox" id="chk-domain-auto" />
       </label>
     </section>
 

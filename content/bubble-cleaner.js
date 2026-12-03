@@ -633,8 +633,17 @@
     const frameHitRatio =
       (frameHitsTop + frameHitsBot + frameHitsLeft + frameHitsRight) / Math.max(1, 2 * (imgW + imgH));
 
+    const edgeMarginY = Math.max(40, spanH * 0.25);
+    const edgeMarginX = Math.max(40, spanW * 0.25);
+    const leakedToDistantFrameEdge =
+      (frameHitsTop > 4 && minSy > edgeMarginY) ||
+      (frameHitsBot > 4 && imgH - 1 - maxSy > edgeMarginY) ||
+      (frameHitsLeft > 4 && minSx > edgeMarginX) ||
+      (frameHitsRight > 4 && imgW - 1 - maxSx > edgeMarginX);
+
     // Reject if leaked into an unbordered open background/page margin
     const leakedOpenBg =
+      leakedToDistantFrameEdge ||
       (frameEdgesTouched >= 3 && frameHitRatio > 0.22) ||
       frameHitRatio > 0.35 ||
       (foundW > imgW * 0.85 && foundH > imgH * 0.80 && frameEdgesTouched >= 2);
