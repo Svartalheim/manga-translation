@@ -69,7 +69,62 @@
    * Computes vertical slices for tall webtoon/manhwa images so vision models read text sharply.
    * Pure function — safe for unit testing.
    */
-  OT.computeVerticalSlices = function computeVerticalSlices(fullWidth, fullHeight, settings = {}) {
+  /**
+   * Finds horizontal "gutters": runs of rows that are a single flat colour across the full width
+   * (the blank gaps between webtoon panels). Returns [{ start, end }] in full-image pixels.
+   */
+  OT.findHorizontalGutters = function findHorizontalGutters(image, fullWidth, fullHeight, options = {}) {
+    const minRunPx = Math.max(12, Number(options.minRunPx) || 24);
+    const tolerance = Number(options.tolerance) || 14;
+    const sampleW = Math.max(16, Math.min(256, fullWidth));
+    const sampleH = Math.max(1, Math.min(fullHeight, 8000));
+    const scaleY = fullHeight / sampleH;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = sampleW;
+      canvas.height = sampleH;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(image, 0, 0, fullWidth, fullHeight, 0, 0, sampleW, sampleH);
+      const { data } = ctx.getImageData(0, 0, sampleW, sampleH);
+      const gutters = [];
+      let runStart = -1;
+      const flush = (rowEnd) => {
+        if (runStart < 0) return;
+        const start = Math.round(runStart * scaleY);
+        const end = Math.round(rowEnd * scaleY);
+        if (end - start >= minRunPx) gutters.push({ start, end });
+        runStart = -1;
+      };
+      for (let y = 0; y < sampleH; y++) {
+        let min = 255;
+        let max = 0;
+        const rowOff = y * sampleW * 4;
+        for (let x = 0; x < sampleW; x++) {
+          const i = rowOff + x * 4;
+          const lum = (data[i] * 299 + data[i + 1] * 587 + data[i + 2] * 114) / 1000;
+          if (lum < min) min = lum;
+          if (lum > max) max = lum;
+          if (max - min > tolerance) break;
+        }
+        if (max - min <= tolerance) {
+          if (runStart < 0) runStart = y;
+        } else {
+          flush(y);
+        }
+      }
+      flush(sampleH);
+      return gutters;
+    } catch {
+      return [];
+    }
+  };
+
+  /**
+   * Splits tall strips into slices. When `gutters` (blank panel gaps) are supplied, each cut is
+   * placed in the middle of the widest gap near the target height, with no overlap — so no
+   * speech bubble is ever cut in half. Without a usable gap, falls back to overlapping slices.
+   */
+  OT.computeVerticalSlices = function computeVerticalSlices(fullWidth, fullHeight, settings = {}, gutters = []) {
     const sliceTall = settings.sliceTallImages !== false;
     const tallRatio = Number(settings.tallAspectRatio) || 2.2;
     const maxSliceH = Math.max(600, Number(settings.sliceMaxHeight) || 1600);
@@ -85,13 +140,47 @@
       return [{ y: 0, sliceHeight: fullHeight }];
     }
 
+    const gaps = Array.isArray(gutters) ? gutters.filter((g) => g && g.end > g.start) : [];
+    const minSliceH = Math.round(maxSliceH * 0.45);
+
+    // Best gutter cut in (y + minSliceH, y + maxSliceH]: prefer wide gaps, then ones near the target.
+    const findGutterCut = (y) => {
+      const lo = y + minSliceH;
+      const hi = y + maxSliceH;
+      let best = null;
+      let bestScore = -Infinity;
+      for (const g of gaps) {
+        const a = Math.max(g.start, lo);
+        const b = Math.min(g.end, hi);
+        if (b - a < 8) continue;
+        const cut = Math.round((a + b) / 2);
+        const score = Math.min(b - a, 120) * 4 + (cut - y) / maxSliceH * 100;
+        if (score > bestScore) {
+          bestScore = score;
+          best = cut;
+        }
+      }
+      return best;
+    };
+
     const slices = [];
     let y = 0;
     while (y < fullHeight) {
       const remaining = fullHeight - y;
-      let sliceHeight = Math.min(maxSliceH, remaining);
-      // Avoid tiny trailing slice by absorbing if small enough
-      if (remaining > maxSliceH && remaining - (maxSliceH - overlap) < maxSliceH * 0.35) {
+      if (remaining <= maxSliceH) {
+        slices.push({ y, sliceHeight: remaining });
+        break;
+      }
+      const cut = gaps.length ? findGutterCut(y) : null;
+      // Don't leave a sliver after a gutter cut; just take the rest if it would be tiny
+      if (cut !== null && fullHeight - cut >= maxSliceH * 0.2) {
+        slices.push({ y, sliceHeight: cut - y, cutAtGutter: true });
+        y = cut;
+        continue;
+      }
+      // Fallback: fixed-height slices with overlap (dedupe handles bubbles seen twice)
+      let sliceHeight = maxSliceH;
+      if (remaining - (maxSliceH - overlap) < maxSliceH * 0.35) {
         sliceHeight = Math.ceil(remaining / 2) + Math.floor(overlap / 2);
       }
       slices.push({ y, sliceHeight });
@@ -148,6 +237,16 @@
    * Returns an untainted HTMLImageElement (or Canvas) for pixel sampling and slicing.
    * Uses direct canvas draw if same-origin, otherwise fetches via MV3 background worker.
    */
+  // Sample the whole data URL (not just its header) so different canvases with the same size
+  // don't collide in the persistent translation cache.
+  function sampleForFingerprint(str, chunks = 96, chunkLen = 48) {
+    if (str.length <= chunks * chunkLen) return str;
+    const step = Math.floor((str.length - chunkLen) / (chunks - 1));
+    let out = `${str.length}:`;
+    for (let i = 0; i < chunks; i++) out += str.substr(i * step, chunkLen);
+    return out;
+  }
+
   OT.acquireUntaintedSource = async function acquireUntaintedSource(el) {
     if (el instanceof HTMLCanvasElement) {
       try {
@@ -157,7 +256,7 @@
           image: img,
           fullWidth: el.width,
           fullHeight: el.height,
-          sourceKey: `canvas:${el.width}x${el.height}:${OT.hashString(dataUrl.slice(0, 4096))}`
+          sourceKey: `canvas:${el.width}x${el.height}:${OT.hashString(sampleForFingerprint(dataUrl))}`
         };
       } catch {
         throw new Error('This canvas is cross-origin protected. Use Crop & Translate (Alt+Shift+S) instead.');
@@ -215,7 +314,12 @@
     const { image, fullWidth, fullHeight, sourceKey } = sourceInfo;
     const maxDim = Math.max(512, Number(settings.maxImageDimension) || 1440);
     const quality = OT.clamp(Number(settings.imageQuality) || 0.88, 0.4, 0.98);
-    const sliceDefs = OT.computeVerticalSlices(fullWidth, fullHeight, settings);
+    const maxSliceH = Math.max(600, Number(settings.sliceMaxHeight) || 1600);
+    const gutters =
+      settings.sliceTallImages !== false && fullHeight > maxSliceH
+        ? OT.findHorizontalGutters(image, fullWidth, fullHeight)
+        : [];
+    const sliceDefs = OT.computeVerticalSlices(fullWidth, fullHeight, settings, gutters);
 
     const slices = sliceDefs.map((def) => {
       const scale = Math.min(1, maxDim / Math.max(fullWidth, def.sliceHeight));

@@ -357,6 +357,43 @@ test('computeVerticalSlices preserves normal pages and cleanly slices tall webto
   }
 });
 
+test('computeVerticalSlices cuts tall strips inside panel gutters without overlap', () => {
+  const proc = loadContentModule('content/image-processor.js');
+  // 800 x 6000 webtoon with blank gaps between panels
+  const gutters = [
+    { start: 1180, end: 1300 },
+    { start: 2500, end: 2620 },
+    { start: 3900, end: 3980 },
+    { start: 5100, end: 5200 }
+  ];
+  const slices = proc.computeVerticalSlices(800, 6000, DEFAULT_SETTINGS, gutters);
+  assert.ok(slices.length >= 4, `Expected >= 4 slices, got ${slices.length}`);
+  assert.equal(slices[0].y, 0);
+  const last = slices[slices.length - 1];
+  assert.equal(last.y + last.sliceHeight, 6000);
+  for (let i = 1; i < slices.length; i++) {
+    const prevEnd = slices[i - 1].y + slices[i - 1].sliceHeight;
+    assert.equal(slices[i].y, prevEnd, 'Gutter cuts must be contiguous (no overlap, no gap)');
+    assert.ok(
+      gutters.some((g) => prevEnd > g.start && prevEnd < g.end),
+      `Cut at ${prevEnd} must fall inside a gutter`
+    );
+  }
+  for (const sl of slices) assert.ok(sl.sliceHeight <= 1600, 'Slices must respect sliceMaxHeight');
+});
+
+test('computeVerticalSlices falls back to overlapping slices when no gutter is usable', () => {
+  const proc = loadContentModule('content/image-processor.js');
+  // Only a gutter far too early to use -> must fall back, still covering the full height
+  const slices = proc.computeVerticalSlices(800, 6000, DEFAULT_SETTINGS, [{ start: 100, end: 160 }]);
+  const last = slices[slices.length - 1];
+  assert.equal(slices[0].y, 0);
+  assert.equal(last.y + last.sliceHeight, 6000);
+  for (let i = 1; i < slices.length; i++) {
+    assert.ok(slices[i].y <= slices[i - 1].y + slices[i - 1].sliceHeight, 'No uncovered rows');
+  }
+});
+
 test('ZIP builder produces valid PKZIP archive structure with intact file payloads', () => {
   const zipMod = loadContentModule('content/zip-builder.js');
   const f1 = new TextEncoder().encode('hello page 1');

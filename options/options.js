@@ -416,7 +416,7 @@ function bindEvents() {
 
   $('btn-clear-cache').addEventListener('click', async () => {
     await sendBg({ type: MSG.CLEAR_TAB_CONTEXT });
-    setSaveStatus('Session cache & context cleared!', true);
+    setSaveStatus('Translation cache & context cleared!', true);
   });
 
   $('btn-add-glossary').addEventListener('click', () => {

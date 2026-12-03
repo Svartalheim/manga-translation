@@ -725,6 +725,9 @@
         type: OT.MSG.TRANSLATE_IMAGE,
         ...payload,
         sourceUrl: el.currentSrc || el.src || location.href,
+        // Reading position, so context memory follows reading order (not completion order)
+        pageUrl: location.href.split('#')[0],
+        pageOrder: Math.round(el.getBoundingClientRect().top + window.scrollY),
         bypassCache
       });
 

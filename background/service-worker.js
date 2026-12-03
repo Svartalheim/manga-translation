@@ -18,8 +18,6 @@ import {
   translateImageSlice
 } from '../shared/omniroute-client.js';
 
-// Per-tab rolling context memory for consistent names/terms across manga pages
-const tabContextMap = new Map();
 // Per-tab auto-translate-on-scroll state, scoped to the site it was turned on for.
 // Stored as { [tabId]: hostname } in chrome.storage.session (survives SW sleep & chapter nav).
 // If the tab navigates to a different site (e.g. Google Images), the toggle no longer applies
@@ -111,7 +109,7 @@ async function setTabAutoScroll(tabId, enabled, host) {
 
 if (chrome.tabs?.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
-    tabContextMap.delete(tabId);
+    clearTabContext(tabId).catch(() => {});
     setTabAutoScroll(tabId, false).catch(() => {});
   });
 }
@@ -174,9 +172,6 @@ chrome.runtime.onStartup.addListener(() => {
   setupContextMenus();
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  tabContextMap.delete(tabId);
-});
 
 async function ensureContentScriptAndSend(tabId, message) {
   try {
@@ -285,7 +280,8 @@ function getCacheKey(imageKey, settings, profile, renderMode) {
     settings.targetLang,
     settings.translationStyle,
     settings.translateSfx ? 'sfx1' : 'sfx0',
-    settings.keepHonorifics ? 'hon1' : 'hon0'
+    settings.keepHonorifics ? 'hon1' : 'hon0',
+    hashText(JSON.stringify(settings.glossary || []) + '\u0000' + (settings.customInstructions || ''))
   ].join('|');
 }
 
@@ -344,22 +340,245 @@ function setCacheEntry(key, value) {
     if (oldestKey) translationCache.delete(oldestKey);
   }
   translationCache.set(key, value);
+  putPersistentCache(key, value).catch(() => {});
 }
 
-function updateTabContext(tabId, regions, maxPages = 5) {
-  if (!tabId || !Array.isArray(regions) || regions.length === 0) return;
+function hashText(str) {
+  // FNV-1a 32-bit
+  let h = 0x811c9dc5;
+  const s = String(str || '');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36);
+}
+
+// ---------------------------------------------------------------------------
+// Persistent translation cache (IndexedDB). The in-memory Map above is only an L1:
+// MV3 service workers are killed after ~30s idle, which used to wipe every cached page.
+// ---------------------------------------------------------------------------
+const CACHE_DB_NAME = 'omnitorii-cache';
+const CACHE_STORE = 'translations';
+const MAX_PERSIST_OVERLAY = 400;
+const MAX_PERSIST_REDRAW = 40; // redraw payloads carry full images, keep far fewer
+const PRUNE_EVERY_N_PUTS = 20;
+let cacheDbPromise = null;
+let putsSincePrune = 0;
+
+function openCacheDb() {
+  if (!cacheDbPromise) {
+    cacheDbPromise = new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') {
+        reject(new Error('IndexedDB unavailable'));
+        return;
+      }
+      const req = indexedDB.open(CACHE_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(CACHE_STORE)) {
+          const store = db.createObjectStore(CACHE_STORE, { keyPath: 'key' });
+          store.createIndex('ts', 'ts');
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    }).catch((err) => {
+      cacheDbPromise = null;
+      throw err;
+    });
+  }
+  return cacheDbPromise;
+}
+
+function idbRequest(req) {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function getPersistentCache(key) {
+  try {
+    const db = await openCacheDb();
+    const rec = await idbRequest(db.transaction(CACHE_STORE).objectStore(CACHE_STORE).get(key));
+    return rec?.payload || null;
+  } catch {
+    return null;
+  }
+}
+
+async function putPersistentCache(key, payload) {
+  try {
+    const db = await openCacheDb();
+    const kind = payload?.renderMode === 'ai-redraw' ? 'redraw' : 'overlay';
+    await idbRequest(
+      db.transaction(CACHE_STORE, 'readwrite')
+        .objectStore(CACHE_STORE)
+        .put({ key, kind, ts: Date.now(), payload: { ...payload, cached: false } })
+    );
+    putsSincePrune++;
+    if (putsSincePrune >= PRUNE_EVERY_N_PUTS) {
+      putsSincePrune = 0;
+      await prunePersistentCache();
+    }
+  } catch {
+    // Persistent cache is best-effort
+  }
+}
+
+async function prunePersistentCache() {
+  const db = await openCacheDb();
+  await new Promise((resolve) => {
+    const tx = db.transaction(CACHE_STORE, 'readwrite');
+    const counts = { overlay: 0, redraw: 0 };
+    const req = tx.objectStore(CACHE_STORE).index('ts').openCursor(null, 'prev'); // newest first
+    req.onsuccess = () => {
+      const cur = req.result;
+      if (!cur) return;
+      const kind = cur.value?.kind === 'redraw' ? 'redraw' : 'overlay';
+      counts[kind]++;
+      const limit = kind === 'redraw' ? MAX_PERSIST_REDRAW : MAX_PERSIST_OVERLAY;
+      if (counts[kind] > limit) cur.delete();
+      cur.continue();
+    };
+    tx.oncomplete = resolve;
+    tx.onerror = resolve;
+    tx.onabort = resolve;
+  });
+}
+
+async function clearPersistentCache() {
+  try {
+    const db = await openCacheDb();
+    await idbRequest(db.transaction(CACHE_STORE, 'readwrite').objectStore(CACHE_STORE).clear());
+  } catch {
+    // ignore
+  }
+}
+
+async function getCachedTranslation(key) {
+  if (translationCache.has(key)) return translationCache.get(key);
+  const persisted = await getPersistentCache(key);
+  if (persisted) {
+    if (translationCache.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = translationCache.keys().next().value;
+      if (oldestKey) translationCache.delete(oldestKey);
+    }
+    translationCache.set(key, persisted);
+  }
+  return persisted;
+}
+
+// ---------------------------------------------------------------------------
+// Context memory (names/terms consistency across pages).
+// Persisted in chrome.storage.session so it survives service-worker sleep, scoped per
+// tab + site, and ordered by READING order (page position), not by completion order —
+// with concurrent translation, page 5 must never be given page 6 as "previous" context.
+// ---------------------------------------------------------------------------
+const CONTEXT_STORE_KEY = 'omnitorii_tab_context_v1';
+const MAX_CONTEXT_ENTRIES_PER_SCOPE = 40;
+let contextLock = Promise.resolve();
+
+function withContextLock(fn) {
+  const run = contextLock.then(fn, fn);
+  contextLock = run.catch(() => {});
+  return run;
+}
+
+async function loadContextStore() {
+  try {
+    if (!chrome.storage?.session) return {};
+    const data = await chrome.storage.session.get(CONTEXT_STORE_KEY);
+    const obj = data?.[CONTEXT_STORE_KEY];
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+  } catch {
+    return {};
+  }
+}
+
+async function saveContextStore(obj) {
+  try {
+    if (chrome.storage?.session) await chrome.storage.session.set({ [CONTEXT_STORE_KEY]: obj });
+  } catch {
+    // ignore
+  }
+}
+
+function contextScopeKey(tabId, host) {
+  return `${tabId}|${normalizeHost(host)}`;
+}
+
+// Order entries the way a reader encountered them: earlier documents (by time) first,
+// then pages of the current document by their vertical position.
+function selectPriorContext(entries, { imageKey, pageUrl, pageOrder }, maxPages) {
+  const hasOrder = Number.isFinite(pageOrder);
+  const otherDocs = [];
+  const sameDoc = [];
+  for (const e of entries) {
+    if (!e || !Array.isArray(e.lines) || e.lines.length === 0) continue;
+    if (imageKey && e.imageKey === imageKey) continue;
+    if (pageUrl && e.pageUrl === pageUrl) {
+      if (hasOrder && Number.isFinite(e.pageOrder) && e.pageOrder > pageOrder) continue; // page below us
+      sameDoc.push(e);
+    } else {
+      otherDocs.push(e);
+    }
+  }
+  otherDocs.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  sameDoc.sort((a, b) => (a.pageOrder ?? 0) - (b.pageOrder ?? 0) || (a.ts || 0) - (b.ts || 0));
+  return [...otherDocs, ...sameDoc].slice(-Math.max(1, maxPages)).map((e) => ({ ts: e.ts, lines: e.lines }));
+}
+
+async function getTabContextHistory(tabId, host, info, maxPages = 5) {
+  if (!tabId) return [];
+  const store = await loadContextStore();
+  const entries = store[contextScopeKey(tabId, host)] || [];
+  return selectPriorContext(entries, info, maxPages);
+}
+
+function updateTabContext(tabId, host, info, regions) {
+  if (!tabId || !Array.isArray(regions) || regions.length === 0) return Promise.resolve();
   const lines = regions
     .filter((r) => r.original && r.translation)
     .slice(0, 14)
     .map((r) => `${r.original.slice(0, 45)} => ${r.translation.slice(0, 60)}`);
-  if (lines.length === 0) return;
+  if (lines.length === 0) return Promise.resolve();
 
-  const history = tabContextMap.get(tabId) || [];
-  history.push({ ts: Date.now(), lines });
-  while (history.length > Math.max(1, maxPages)) {
-    history.shift();
-  }
-  tabContextMap.set(tabId, history);
+  return withContextLock(async () => {
+    const store = await loadContextStore();
+    const scope = contextScopeKey(tabId, host);
+    let entries = Array.isArray(store[scope]) ? store[scope] : [];
+    if (info.imageKey) entries = entries.filter((e) => e.imageKey !== info.imageKey);
+    entries.push({
+      imageKey: info.imageKey || '',
+      pageUrl: info.pageUrl || '',
+      pageOrder: Number.isFinite(info.pageOrder) ? info.pageOrder : null,
+      ts: Date.now(),
+      lines
+    });
+    if (entries.length > MAX_CONTEXT_ENTRIES_PER_SCOPE) {
+      entries.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+      entries = entries.slice(-MAX_CONTEXT_ENTRIES_PER_SCOPE);
+    }
+    store[scope] = entries;
+    await saveContextStore(store);
+  });
+}
+
+function clearTabContext(tabId) {
+  return withContextLock(async () => {
+    const store = await loadContextStore();
+    const prefix = `${tabId}|`;
+    let changed = false;
+    for (const key of Object.keys(store)) {
+      if (key.startsWith(prefix)) {
+        delete store[key];
+        changed = true;
+      }
+    }
+    if (changed) await saveContextStore(store);
+  });
 }
 
 async function runWithConcurrency(items, limit, worker) {
@@ -404,18 +623,16 @@ async function handleTranslateImage(message, sender) {
   const renderMode = message.renderModeOverride || profile.renderMode || 'overlay';
   const cacheKey = message.imageKey ? getCacheKey(message.imageKey, settings, profile, renderMode) : null;
 
-  if (cacheKey && !message.bypassCache && translationCache.has(cacheKey)) {
-    const cached = translationCache.get(cacheKey);
-    return {
-      ok: true,
-      ...cached,
-      cached: true
-    };
+  if (cacheKey && !message.bypassCache) {
+    const cached = await getCachedTranslation(cacheKey);
+    if (cached) {
+      return {
+        ok: true,
+        ...cached,
+        cached: true
+      };
+    }
   }
-
-  const contextHistory = tabId && settings.useContextMemory
-    ? tabContextMap.get(tabId) || []
-    : [];
 
   let hostname = '';
   try {
@@ -423,6 +640,16 @@ async function handleTranslateImage(message, sender) {
   } catch {
     hostname = '';
   }
+  const contextHost = hostname || message.pageHost || '';
+  const contextInfo = {
+    imageKey: message.imageKey || '',
+    pageUrl: message.pageUrl || sender?.tab?.url?.split('#')[0] || '',
+    pageOrder: Number.isFinite(message.pageOrder) ? message.pageOrder : null
+  };
+  const contextWindow = settings.contextWindowPages || 5;
+  const contextHistory = tabId && settings.useContextMemory
+    ? await getTabContextHistory(tabId, contextHost, contextInfo, contextWindow)
+    : [];
 
   try {
     const sliceConcurrency = Math.min(2, settings.maxConcurrency || 2);
@@ -477,7 +704,7 @@ async function handleTranslateImage(message, sender) {
       const latencyMs = Date.now() - started;
 
       if (tabId && settings.useContextMemory && finalRegions.length > 0) {
-        updateTabContext(tabId, finalRegions, settings.contextWindowPages || 5);
+        await updateTabContext(tabId, contextHost, contextInfo, finalRegions);
       }
 
       const payload = {
@@ -562,7 +789,7 @@ async function handleTranslateImage(message, sender) {
     const latencyMs = Date.now() - started;
 
     if (tabId && settings.useContextMemory) {
-      updateTabContext(tabId, finalRegions, settings.contextWindowPages || 5);
+      await updateTabContext(tabId, contextHost, contextInfo, finalRegions);
     }
 
     const payload = {
@@ -678,8 +905,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case MSG.CLEAR_TAB_CONTEXT: {
         const tabId = message.tabId || sender?.tab?.id;
-        if (tabId) tabContextMap.delete(tabId);
+        if (tabId) await clearTabContext(tabId);
+        else await withContextLock(() => saveContextStore({}));
         translationCache.clear();
+        await clearPersistentCache();
         return { ok: true };
       }
 
