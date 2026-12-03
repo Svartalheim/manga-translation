@@ -682,6 +682,8 @@
 
     state.status = 'translating';
     state.errorMsg = '';
+    // Remember which picture this result belongs to (readers may reuse the same <img>)
+    state.autoSrc = el instanceof HTMLImageElement ? el.currentSrc || el.src || '' : '';
     if (hoveredEl === el) renderToolbarFor(el);
 
     try {
@@ -885,8 +887,22 @@
     OT.showToast('Cleared translated overlays on this page', 'info', 1800);
   }
 
-  // Auto-translate scroll observer with concurrency-limited queue
-  function isNearViewport(el, marginPx = 450) {
+  // Auto-translate scroll observer with concurrency-limited queue.
+  //
+  // Design notes (why this is not "observe candidates once, unobserve on hit"):
+  // - Every <img>/<canvas> is observed, not only ones that already look like comic pages.
+  //   Lazy-loaded pages are usually tiny / not loaded / placeholder src at setup time.
+  // - Elements stay observed after intersecting; we track which are in/near the viewport
+  //   so we can re-check them when they finish loading or their src changes.
+  // - src/srcset swaps (data-src -> src lazy loading, readers reusing one <img>) are
+  //   watched via attribute mutations, and stale overlays are reset.
+  const AUTO_MARGIN_PX = 450;
+  const AUTO_MAX_RETRIES = 2;
+  const AUTO_RETRY_DELAY_MS = 4000;
+  const nearViewportEls = new Set();
+  let autoSweepTimer = null;
+
+  function isNearViewport(el, marginPx = AUTO_MARGIN_PX) {
     const r = el.getBoundingClientRect();
     const vh = window.innerHeight || 900;
     return r.bottom >= -marginPx && r.top <= vh + marginPx;
@@ -895,6 +911,30 @@
   function clearScrollQueue() {
     scrollQueue.length = 0;
     scrollQueuedSet.clear();
+  }
+
+  function getElementSrc(el) {
+    if (el instanceof HTMLImageElement) return el.currentSrc || el.src || '';
+    return '';
+  }
+
+  // Whether this element still needs (re)translation from the auto pipeline.
+  function needsAutoTranslate(el) {
+    const st = items.get(el);
+    if (!st) return true;
+    if (st.status === 'translating') return false;
+    // Same element now shows a different picture -> drop stale result and redo it
+    if (st.status !== 'idle' && el instanceof HTMLImageElement && st.autoSrc && st.autoSrc !== getElementSrc(el)) {
+      clearState(st);
+      st.autoRetries = 0;
+      st.autoSrc = '';
+      return true;
+    }
+    if (st.status === 'idle') return true;
+    if (st.status === 'error') {
+      return (st.autoRetries || 0) < AUTO_MAX_RETRIES && Date.now() - (st.autoErrorAt || 0) >= AUTO_RETRY_DELAY_MS;
+    }
+    return false; // done
   }
 
   function pumpScrollQueue() {
@@ -906,31 +946,40 @@
     while (scrollActiveWorkers < maxWorkers && scrollQueue.length > 0) {
       const el = scrollQueue.shift();
       scrollQueuedSet.delete(el);
-      if (!el || !el.isConnected || !isAutoScrollComicCandidate(el)) continue;
-      const st = items.get(el);
-      if (st && st.status !== 'idle') continue;
-      // If images above finished loading and pushed this page far off-screen,
-      // skip translating it now and re-observe until the user actually scrolls to it.
-      if (!isNearViewport(el, 450)) {
-        intersectionObserver?.observe(el);
-        continue;
-      }
+      if (!el || !el.isConnected) continue;
+      // Not eligible / scrolled away: it stays observed, so it will be picked up again later.
+      if (!isAutoScrollComicCandidate(el) || !needsAutoTranslate(el)) continue;
+      if (!isNearViewport(el)) continue;
+
       scrollActiveWorkers++;
       translateElement(el, { silent: true })
+        .then((ok) => {
+          const st = items.get(el);
+          if (!st) return;
+          if (ok) {
+            st.autoRetries = 0;
+          } else {
+            st.autoRetries = (st.autoRetries || 0) + 1;
+            st.autoErrorAt = Date.now();
+            if (st.autoRetries < AUTO_MAX_RETRIES) setTimeout(runAutoSweep, AUTO_RETRY_DELAY_MS + 50);
+          }
+        })
         .catch(() => {})
         .finally(() => {
           scrollActiveWorkers = Math.max(0, scrollActiveWorkers - 1);
           pumpScrollQueue();
+          // src may have changed while we were translating
+          scheduleAutoSweep(150);
         });
     }
   }
 
   function enqueueScrollCandidate(el) {
     if (!el || scrollQueuedSet.has(el)) return;
+    if (!isAutoTranslateActive()) return;
     if (!isAutoScrollComicCandidate(el)) return;
-    if (!isNearViewport(el, 450)) return;
-    const st = items.get(el);
-    if (st && st.status !== 'idle') return;
+    if (!isNearViewport(el)) return;
+    if (!needsAutoTranslate(el)) return;
     scrollQueuedSet.add(el);
     scrollQueue.push(el);
     // Always prioritize pages closest to the top of the current viewport
@@ -938,11 +987,38 @@
     pumpScrollQueue();
   }
 
+  function observeForAutoTranslate(el) {
+    if (!intersectionObserver || !el || !el.isConnected) return;
+    if (!(el instanceof HTMLImageElement || el instanceof HTMLCanvasElement)) return;
+    if (el.closest('#omnitorii-overlay-host, #omnitorii-ui-host, #omnitorii-editor-host')) return;
+    intersectionObserver.observe(el); // idempotent for an already-observed element
+  }
+
+  // Safety net: re-check everything currently near the viewport.
+  function runAutoSweep() {
+    autoSweepTimer = null;
+    if (!isAutoTranslateActive()) return;
+    for (const el of nearViewportEls) {
+      if (!el.isConnected) {
+        nearViewportEls.delete(el);
+        continue;
+      }
+      enqueueScrollCandidate(el);
+    }
+  }
+
+  function scheduleAutoSweep(delay = 250) {
+    if (!intersectionObserver) return;
+    if (autoSweepTimer) return; // throttle: a sweep is already pending
+    autoSweepTimer = setTimeout(runAutoSweep, delay);
+  }
+
   function setupAutoTranslateObserver() {
     if (intersectionObserver) {
       intersectionObserver.disconnect();
       intersectionObserver = null;
     }
+    nearViewportEls.clear();
     if (!isAutoTranslateActive()) {
       clearScrollQueue();
       return;
@@ -951,22 +1027,20 @@
     intersectionObserver = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
           const el = entry.target;
-          intersectionObserver?.unobserve(el);
-          enqueueScrollCandidate(el);
+          if (entry.isIntersecting) {
+            nearViewportEls.add(el);
+            enqueueScrollCandidate(el);
+          } else {
+            nearViewportEls.delete(el);
+          }
         }
       },
-      { rootMargin: '450px 0px' }
+      { rootMargin: `${AUTO_MARGIN_PX}px 0px` }
     );
 
     for (const el of document.querySelectorAll('img, canvas')) {
-      if (isAutoScrollComicCandidate(el)) {
-        const st = items.get(el);
-        if (!st || st.status === 'idle') {
-          intersectionObserver.observe(el);
-        }
-      }
+      observeForAutoTranslate(el);
     }
   }
 
@@ -1004,33 +1078,60 @@
       { passive: true }
     );
 
-    // Watch for lazy-loaded manga/webtoon images appended on scroll
+    // Re-check pages when they finish loading (load does not bubble, so use capture)
+    document.addEventListener(
+      'load',
+      (e) => {
+        const el = e.target;
+        if (!(el instanceof HTMLImageElement) || !isAutoTranslateActive()) return;
+        observeForAutoTranslate(el);
+        if (nearViewportEls.has(el) || isNearViewport(el)) enqueueScrollCandidate(el);
+      },
+      true
+    );
+
+    // Safety net after scrolling settles (covers sites that resize/swap images without events we see)
+    window.addEventListener(
+      'scroll',
+      () => {
+        if (isAutoTranslateActive()) scheduleAutoSweep(300);
+      },
+      { passive: true, capture: true }
+    );
+
+    // Watch for lazy-loaded manga/webtoon images appended on scroll, and src swaps
     const mo = new MutationObserver((mutations) => {
       if (!isAutoTranslateActive()) return;
+      let touched = false;
       for (const mut of mutations) {
+        if (mut.type === 'attributes') {
+          const el = mut.target;
+          if (el instanceof HTMLImageElement || el instanceof HTMLCanvasElement) {
+            observeForAutoTranslate(el);
+            touched = true;
+          }
+          continue;
+        }
         for (const node of mut.addedNodes) {
           if (node.nodeType !== 1) continue;
-          const imgs =
+          const els =
             node instanceof HTMLImageElement || node instanceof HTMLCanvasElement
               ? [node]
               : Array.from(node.querySelectorAll?.('img, canvas') || []);
-          for (const el of imgs) {
-            if (el instanceof HTMLImageElement && !el.complete) {
-              el.addEventListener(
-                'load',
-                () => {
-                  if (isAutoScrollComicCandidate(el)) intersectionObserver?.observe(el);
-                },
-                { once: true }
-              );
-            } else if (isAutoScrollComicCandidate(el)) {
-              intersectionObserver?.observe(el);
-            }
+          for (const el of els) {
+            observeForAutoTranslate(el);
+            touched = true;
           }
         }
       }
+      if (touched) scheduleAutoSweep(200);
     });
-    mo.observe(document.documentElement, { childList: true, subtree: true });
+    mo.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['src', 'srcset', 'width', 'height', 'style', 'class']
+    });
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -1148,7 +1249,7 @@
   async function init() {
     await loadCurrentSettings();
     try {
-      const res = await OT.sendMessage({ type: OT.MSG.GET_TAB_AUTO_SCROLL });
+      const res = await OT.sendMessage({ type: OT.MSG.GET_TAB_AUTO_SCROLL, hostname: location.hostname });
       if (res?.ok) tabAutoScrollEnabled = Boolean(res.enabled);
     } catch {
       // Ignore if background unavailable

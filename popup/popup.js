@@ -307,7 +307,7 @@ async function init() {
   const [res, tabAutoRes] = await Promise.all([
     sendBg({ type: MSG.GET_SETTINGS }),
     currentTab?.id
-      ? sendBg({ type: MSG.GET_TAB_AUTO_SCROLL, tabId: currentTab.id }).catch(() => null)
+      ? sendBg({ type: MSG.GET_TAB_AUTO_SCROLL, tabId: currentTab.id, hostname: currentHostname }).catch(() => null)
       : Promise.resolve(null)
   ]);
   if (tabAutoRes?.ok) {
@@ -422,7 +422,7 @@ async function init() {
       if (mode === 'off') {
         currentTabAutoScroll = false;
         if (currentTab?.id) {
-          await sendBg({ type: MSG.SET_TAB_AUTO_SCROLL, tabId: currentTab.id, enabled: false });
+          await sendBg({ type: MSG.SET_TAB_AUTO_SCROLL, tabId: currentTab.id, hostname: currentHostname, enabled: false });
         }
         const nextAuto = [...autoSet].filter((d) => !matchHost(d));
         await persistSettings({ autoTranslate: false, autoTranslateDomains: nextAuto });
@@ -431,12 +431,12 @@ async function init() {
         const nextAuto = [...autoSet].filter((d) => !matchHost(d));
         await persistSettings({ autoTranslate: false, autoTranslateDomains: nextAuto });
         if (currentTab?.id) {
-          await sendBg({ type: MSG.SET_TAB_AUTO_SCROLL, tabId: currentTab.id, enabled: true });
+          await sendBg({ type: MSG.SET_TAB_AUTO_SCROLL, tabId: currentTab.id, hostname: currentHostname, enabled: true });
         }
       } else if (mode === 'site' && currentHostname) {
         currentTabAutoScroll = false;
         if (currentTab?.id) {
-          await sendBg({ type: MSG.SET_TAB_AUTO_SCROLL, tabId: currentTab.id, enabled: false });
+          await sendBg({ type: MSG.SET_TAB_AUTO_SCROLL, tabId: currentTab.id, hostname: currentHostname, enabled: false });
         }
         autoSet.add(currentHostname);
         const nextDisabled = [...disabledSet].filter((d) => !matchHost(d));

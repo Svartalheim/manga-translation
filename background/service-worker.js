@@ -20,55 +20,115 @@ import {
 
 // Per-tab rolling context memory for consistent names/terms across manga pages
 const tabContextMap = new Map();
-// Per-tab auto-translate-on-scroll state (persisted in chrome.storage.session across SW sleep & chapter nav)
-const TAB_AUTO_SCROLL_KEY = 'omnitorii_tab_auto_scroll_v1';
-const tabAutoScrollMemory = new Set();
+// Per-tab auto-translate-on-scroll state, scoped to the site it was turned on for.
+// Stored as { [tabId]: hostname } in chrome.storage.session (survives SW sleep & chapter nav).
+// If the tab navigates to a different site (e.g. Google Images), the toggle no longer applies
+// and is cleared, so it can't trigger translation of every image there.
+const TAB_AUTO_SCROLL_KEY = 'omnitorii_tab_auto_scroll_v2';
+const tabAutoScrollMemory = new Map(); // tabId -> normalized hostname
 
-async function loadTabAutoScrollSet() {
+function normalizeHost(host) {
+  return String(host || '').toLowerCase().replace(/^www\./, '');
+}
+
+function hostFromUrl(url) {
+  try {
+    const u = new URL(url);
+    return /^https?:$/.test(u.protocol) ? normalizeHost(u.hostname) : '';
+  } catch {
+    return '';
+  }
+}
+
+async function loadTabAutoScrollMap() {
   try {
     if (chrome.storage?.session) {
       const data = await chrome.storage.session.get(TAB_AUTO_SCROLL_KEY);
-      const arr = Array.isArray(data?.[TAB_AUTO_SCROLL_KEY]) ? data[TAB_AUTO_SCROLL_KEY] : [];
+      const obj = data?.[TAB_AUTO_SCROLL_KEY];
       tabAutoScrollMemory.clear();
-      for (const id of arr) {
-        if (Number.isInteger(id)) tabAutoScrollMemory.add(id);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        for (const [id, host] of Object.entries(obj)) {
+          const tabId = Number(id);
+          if (Number.isInteger(tabId) && typeof host === 'string' && host) {
+            tabAutoScrollMemory.set(tabId, host);
+          }
+        }
       }
     }
   } catch {
-    // Fallback to in-memory set
+    // Fallback to in-memory map
   }
   return tabAutoScrollMemory;
 }
 
-async function saveTabAutoScrollSet(set) {
+async function saveTabAutoScrollMap(map) {
   try {
     if (chrome.storage?.session) {
-      await chrome.storage.session.set({ [TAB_AUTO_SCROLL_KEY]: [...set] });
+      await chrome.storage.session.set({ [TAB_AUTO_SCROLL_KEY]: Object.fromEntries(map) });
     }
   } catch {
     // Ignore storage.session errors
   }
 }
 
-async function getTabAutoScroll(tabId) {
-  if (!Number.isInteger(tabId)) return false;
-  const set = await loadTabAutoScrollSet();
-  return set.has(tabId);
+async function resolveTabHost(tabId, explicitHost, sender) {
+  if (explicitHost) return normalizeHost(explicitHost);
+  if (sender?.tab?.id === tabId && sender.tab.url) return hostFromUrl(sender.tab.url);
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    return hostFromUrl(tab?.url || tab?.pendingUrl || '');
+  } catch {
+    return '';
+  }
 }
 
-async function setTabAutoScroll(tabId, enabled) {
+// Returns true only if auto-scroll is on for this tab AND the tab is still on the same site.
+async function getTabAutoScroll(tabId, currentHost) {
   if (!Number.isInteger(tabId)) return false;
-  const set = await loadTabAutoScrollSet();
-  if (enabled) set.add(tabId);
-  else set.delete(tabId);
-  await saveTabAutoScrollSet(set);
-  return set.has(tabId);
+  const map = await loadTabAutoScrollMap();
+  const savedHost = map.get(tabId);
+  if (!savedHost) return false;
+  const host = normalizeHost(currentHost);
+  if (!host) return false;
+  if (host !== savedHost) {
+    // Tab moved to another site: drop the stale toggle
+    map.delete(tabId);
+    await saveTabAutoScrollMap(map);
+    return false;
+  }
+  return true;
+}
+
+async function setTabAutoScroll(tabId, enabled, host) {
+  if (!Number.isInteger(tabId)) return false;
+  const map = await loadTabAutoScrollMap();
+  const normalized = normalizeHost(host);
+  if (enabled && normalized) map.set(tabId, normalized);
+  else map.delete(tabId);
+  await saveTabAutoScrollMap(map);
+  return map.has(tabId);
 }
 
 if (chrome.tabs?.onRemoved) {
   chrome.tabs.onRemoved.addListener((tabId) => {
     tabContextMap.delete(tabId);
     setTabAutoScroll(tabId, false).catch(() => {});
+  });
+}
+
+// Clear the toggle as soon as the tab navigates to a different site
+if (chrome.tabs?.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (!changeInfo.url) return;
+    (async () => {
+      const map = await loadTabAutoScrollMap();
+      const savedHost = map.get(tabId);
+      if (!savedHost) return;
+      if (hostFromUrl(changeInfo.url) !== savedHost) {
+        map.delete(tabId);
+        await saveTabAutoScrollMap(map);
+      }
+    })().catch(() => {});
   });
 }
 
@@ -635,13 +695,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case MSG.GET_TAB_AUTO_SCROLL: {
         const tabId = message.tabId ?? sender?.tab?.id;
-        const enabled = await getTabAutoScroll(tabId);
+        const host = await resolveTabHost(tabId, message.hostname, sender);
+        const enabled = await getTabAutoScroll(tabId, host);
         return { ok: true, enabled };
       }
 
       case MSG.SET_TAB_AUTO_SCROLL: {
         const tabId = message.tabId ?? sender?.tab?.id;
-        const enabled = await setTabAutoScroll(tabId, Boolean(message.enabled));
+        const host = Number.isInteger(tabId) ? await resolveTabHost(tabId, message.hostname, sender) : '';
+        const enabled = await setTabAutoScroll(tabId, Boolean(message.enabled), host);
         if (Number.isInteger(tabId)) {
           await ensureContentScriptAndSend(tabId, {
             type: MSG.CMD_SET_TAB_AUTO_SCROLL,
